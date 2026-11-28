@@ -93,6 +93,52 @@ func TestRealGuestSessions(t *testing.T) {
 		})
 	}
 	t.Run("read-only-identity", func(t *testing.T) { testReadOnlyIdentity(t, ctx, binary, kernel, fixture) })
+	t.Run("disconnect-capacity", func(t *testing.T) {
+		s, err := launchService(t, ctx, binary, kernel, fixture, t.TempDir(), 512, 0, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		socket, guest := observeGuest(t, s)
+		affected := s.authenticate(t, socket)
+		healthy := s.connect(t)
+		excess, err := net.DialTimeout("tcp", s.address, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer excess.Close()
+		excess.SetReadDeadline(time.Now().Add(time.Second))
+		var first [1]byte
+		if n, err := excess.Read(first[:]); n != 0 || !(errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET)) {
+			t.Fatalf("excess connection: read %d, %v", n, err)
+		}
+		if id, err := nativeBackend(ctx, *guest); err != nil || id != guest.backend {
+			t.Fatal("native guest not present before disconnect", err)
+		}
+		started := time.Now()
+		deadline := started.Add(5 * time.Second)
+		affected.Close()
+		if err := guest.assertTeardown(deadline, s.stopObservedService); err != nil {
+			t.Fatal(err)
+		}
+		reaped := time.Since(started)
+		replacement, err := net.DialTimeout("tcp", s.address, time.Until(deadline))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer replacement.Close()
+		replacement.SetReadDeadline(deadline)
+		// A guest banner proves the server admitted the replacement before the deadline.
+		var prefix [4]byte
+		if _, err := io.ReadFull(replacement, prefix[:]); err != nil || string(prefix[:]) != "SSH-" {
+			t.Fatalf("replacement guest banner %q: %v", prefix, err)
+		}
+		t.Logf("released worker, native VM and state in %s; replacement banner in %s",
+			reaped.Round(time.Millisecond), time.Since(started).Round(time.Millisecond))
+		s.authenticate(t, &readerConn{Conn: replacement, reader: io.MultiReader(bytes.NewReader(prefix[:]), replacement)})
+		if out, err := realGuestCommand(healthy, "echo alive"); err != nil || out != "alive" {
+			t.Fatalf("healthy transport: %s %v", out, err)
+		}
+	})
 	t.Run("archive-lifetime", func(t *testing.T) {
 		testArchiveLifetime(t, ctx, binary, kernel, fixture)
 	})

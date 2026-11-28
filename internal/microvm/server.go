@@ -31,6 +31,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -221,7 +222,48 @@ func (s *Server) handle(parent context.Context, client net.Conn, start func(*exe
 		return err
 	}
 	stopBoot()
-	return proxy.Bridge(finishBuffering(), guest)
+	return relayClient(client, finishBuffering(), guest)
+}
+
+func relayClient(client, buffered, guest net.Conn) error {
+	tcp, ok := client.(*net.TCPConn)
+	if !ok {
+		return proxy.Bridge(buffered, guest)
+	}
+	socket, err := tcp.SyscallConn()
+	if err != nil {
+		guest.Close()
+		return err
+	}
+	return proxy.Bridge(buffered, &guestRelay{Conn: guest, client: socket})
+}
+
+type guestRelay struct {
+	net.Conn
+	client syscall.RawConn
+}
+
+func (g *guestRelay) Write(p []byte) (int, error) {
+	total := 0
+	for total < len(p) {
+		if err := g.SetWriteDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
+			return total, err
+		}
+		n, err := g.Conn.Write(p[total:])
+		total += n
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			return total, err
+		}
+		// While the guest write is blocked, the forward copy cannot read peer EOF.
+		var stateErr error
+		if err := g.client.Control(func(fd uintptr) { stateErr = checkTCPPeer(int(fd)) }); err != nil {
+			return total, err
+		}
+		if stateErr != nil {
+			return total, stateErr
+		}
+	}
+	return total, nil
 }
 
 // Buffer the initial client bytes so we can notice disconnects during boot.
