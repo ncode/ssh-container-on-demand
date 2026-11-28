@@ -4,17 +4,13 @@ package microvm
 
 import (
 	"bytes"
-	"crypto/ed25519"
-	"crypto/rand"
 	_ "embed"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
-	"path/filepath"
 
 	"github.com/ncode/ssh-container-on-demand/internal/guestconfig"
 	"golang.org/x/crypto/ssh"
@@ -85,60 +81,6 @@ func anonymousArchive(src io.Reader) (*os.File, error) {
 		return nil, err
 	}
 	return reader, nil
-}
-
-func stableHostKey(cache string) ([]byte, error) {
-	path := filepath.Join(cache, "ssh_host_ed25519_key")
-	key, err := readHostKey(path)
-	if err == nil {
-		return key, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	_, private, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, err
-	}
-	block, err := ssh.MarshalPrivateKey(private, "ssh-container-on-demand")
-	if err != nil {
-		return nil, err
-	}
-	key = pem.EncodeToMemory(block)
-	temp, err := os.CreateTemp(cache, ".host-key-")
-	if err != nil {
-		return nil, err
-	}
-	defer os.Remove(temp.Name())
-	if _, err := temp.Write(key); err != nil {
-		temp.Close()
-		return nil, err
-	}
-	if err := temp.Close(); err != nil {
-		return nil, err
-	}
-	if err := os.Link(temp.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, err
-	}
-	return readHostKey(path)
-}
-
-func readHostKey(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-		return nil, errors.New("cached SSH host key must be a private regular file")
-	}
-	key, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := ssh.ParsePrivateKey(key); err != nil {
-		return nil, fmt.Errorf("invalid cached SSH host key: %w", err)
-	}
-	return key, nil
 }
 
 func appendCPIO(archive *bytes.Buffer, name string, mode int, data []byte) {

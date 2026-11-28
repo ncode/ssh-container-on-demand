@@ -1,0 +1,129 @@
+//go:build linux || (darwin && cgo)
+
+package microvm
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"syscall"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/unix"
+)
+
+const canonicalKey = "ssh_host_ed25519_key"
+const pendingKey = ".ssh_host_ed25519_key.pending"
+
+var errInvalidHostKey = errors.New("invalid cached SSH host key")
+
+func privateKeyFile(path string, flags int, singleName bool) (*os.File, error) {
+	f, err := os.OpenFile(path, flags|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil {
+		st := info.Sys().(*syscall.Stat_t)
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || st.Uid != uint32(os.Geteuid()) || singleName && st.Nlink != 1 {
+			err = errors.New("cached SSH host key entries must be private regular files owned by the service user")
+		}
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func readHostKey(path string, singleName bool) ([]byte, error) {
+	f, err := privateKeyFile(path, os.O_RDONLY, singleName)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	key, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := ssh.ParsePrivateKey(key); err != nil {
+		return nil, errInvalidHostKey
+	}
+	return key, nil
+}
+
+func generateHostKey(w io.Writer) error {
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	block, err := ssh.MarshalPrivateKey(private, "ssh-container-on-demand")
+	if err != nil {
+		return err
+	}
+	return pem.Encode(w, block)
+}
+
+func stableHostKey(cache string) ([]byte, error) { return publishHostKey(cache, generateHostKey) }
+
+func publishHostKey(cache string, generate func(io.Writer) error) ([]byte, error) {
+	path, pending := filepath.Join(cache, canonicalKey), filepath.Join(cache, pendingKey)
+	lock, err := privateKeyFile(filepath.Join(cache, ".host-key.lock"), os.O_CREATE|os.O_RDWR, true)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	for {
+		err = unix.Flock(int(lock.Fd()), unix.LOCK_EX)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock host key cache: %w", err)
+	}
+	canonical, err := readHostKey(path, false)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	_, pendingErr := readHostKey(pending, true)
+	if pendingErr != nil && !os.IsNotExist(pendingErr) && !errors.Is(pendingErr, errInvalidHostKey) {
+		return nil, pendingErr
+	}
+	if !os.IsNotExist(pendingErr) && (canonical != nil || pendingErr != nil) {
+		if err := os.Remove(pending); err != nil {
+			return nil, err
+		}
+	}
+	if canonical != nil {
+		return canonical, nil
+	}
+	if pendingErr != nil {
+		f, err := privateKeyFile(pending, os.O_CREATE|os.O_EXCL|os.O_WRONLY, true)
+		if err != nil {
+			return nil, err
+		}
+		if err := errors.Join(generate(f), f.Close()); err != nil {
+			return nil, errors.Join(err, os.Remove(pending))
+		}
+		if _, err := readHostKey(pending, true); err != nil {
+			return nil, err
+		}
+	}
+	if err := publishKeyName(pending, path); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("publish SSH host key: %w", err)
+		}
+		winner, err := readHostKey(path, false)
+		if err != nil {
+			return nil, err
+		}
+		return winner, os.Remove(pending)
+	}
+	return readHostKey(path, false)
+}

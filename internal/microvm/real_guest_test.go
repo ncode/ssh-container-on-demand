@@ -429,7 +429,7 @@ func launchService(t *testing.T, ctx context.Context, binary, kernel, image, hom
 		}
 		return s
 	}
-	host, user := signer(hostDir), signer(t.TempDir())
+	user := signer(t.TempDir())
 	keyPath := filepath.Join(configDir, "authorized.pub")
 	if err := os.WriteFile(keyPath, ssh.MarshalAuthorizedKey(user.PublicKey()), 0600); err != nil {
 		t.Fatal(err)
@@ -455,7 +455,7 @@ func launchService(t *testing.T, ctx context.Context, binary, kernel, image, hom
 	var exitErr error
 	go func() { exitErr = cmd.Wait(); close(done) }()
 	starting := true
-	svc := &packagedService{logPath: logPath, cmd: cmd, scratch: scratch, sshConfig: &ssh.ClientConfig{User: "shell", Auth: []ssh.AuthMethod{ssh.PublicKeys(user)}, HostKeyCallback: ssh.FixedHostKey(host.PublicKey())}}
+	svc := &packagedService{logPath: logPath, cmd: cmd, scratch: scratch, sshConfig: &ssh.ClientConfig{User: "shell", Auth: []ssh.AuthMethod{ssh.PublicKeys(user)}}}
 	t.Cleanup(func() {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 		select {
@@ -484,6 +484,15 @@ func launchService(t *testing.T, ctx context.Context, binary, kernel, image, hom
 		}
 		for _, line := range strings.Split(string(logs), "\n") {
 			if _, addr, ok := strings.Cut(line, "listening for SSH connections on "); ok {
+				host, err := os.ReadFile(filepath.Join(hostDir, canonicalKey))
+				if err != nil {
+					return nil, err
+				}
+				signer, err := ssh.ParsePrivateKey(host)
+				if err != nil {
+					return nil, err
+				}
+				svc.sshConfig.HostKeyCallback = ssh.FixedHostKey(signer.PublicKey())
 				starting = false
 				svc.address = addr
 				return svc, nil
