@@ -88,6 +88,9 @@ exec "$SSHVM_BACKEND" "$@"`)
 			noLaunch()
 		}
 	}
+	t.Run("after-preparation", func(t *testing.T) {
+		testPreparedMemoryAdmission(t, ctx, binary, kernel, image, home, group, marker)
+	})
 	limit(769)
 	svc, err := launchService(t, ctx, binary, kernel, image, home, 512, 769, 1)
 	if err != nil {
@@ -172,5 +175,148 @@ exec "$SSHVM_BACKEND" "$@"`)
 	svc.connect(t)
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The instrumented package adds a synchronous observation point after formatting.
+// Production workers have no test flags or environment-controlled launch hooks.
+func buildPreparedWorker(t *testing.T, ctx context.Context) string {
+	t.Helper()
+	dir := t.TempDir()
+	src, err := os.ReadFile("worker_linux.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const anchor = "cmd := exec.CommandContext(ctx, \"cloud-hypervisor\","
+	if strings.Count(string(src), anchor) != 1 {
+		t.Fatal("cannot locate backend command construction")
+	}
+	gate := `if err := exec.CommandContext(ctx, os.Getenv("SSHVM_PREPARED_GATE"), dir, fmt.Sprint(resources.MemoryMiB), fmt.Sprint(resources.DiskSizeMiB)).Run(); err != nil { return err }
+	`
+	worker := filepath.Join(dir, "worker_linux.go")
+	if err := os.WriteFile(worker, []byte(strings.Replace(string(src), anchor, gate+anchor, 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	build := func(name string, args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, name, args...)
+		cmd.Dir = "../.."
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("build instrumented package: %s, %v", out, err)
+		}
+	}
+	bootstrap := filepath.Join(dir, "bootstrap")
+	build("make", "guest-bootstrap", "GUEST_BINARY="+bootstrap)
+	overlay := filepath.Join(dir, "overlay.json")
+	writeFixtureJSON(t, overlay, map[string]any{"Replace": map[string]string{
+		"internal/microvm/worker_linux.go": worker, "internal/microvm/assets/bootstrap": bootstrap,
+	}})
+	binary := filepath.Join(dir, "service")
+	build("go", "build", "-overlay", overlay, "-o", binary, ".")
+	return binary
+}
+
+func testPreparedMemoryAdmission(t *testing.T, ctx context.Context, launcher, kernel, image, home, group, launches string) {
+	if os.Getenv("SSHVM_TEST_CGROUP_MOUNTS") == "1" {
+		mode, err := exec.CommandContext(ctx, "findmnt", "-n", "-o", "PROPAGATION", "--target", group).Output()
+		if err != nil || strings.TrimSpace(string(mode)) != "private" {
+			t.Fatal("mount tests require a private mount namespace", err)
+		}
+	}
+	t.Setenv("SSHVM_TEST_BINARY", buildPreparedWorker(t, ctx))
+	dir := t.TempDir()
+	gate := filepath.Join(dir, "prepared")
+	mode := filepath.Join(dir, "mode")
+	state := filepath.Join(dir, "state")
+	t.Setenv("SSHVM_PREPARED_GATE", gate)
+	t.Setenv("SSHVM_GATE_MODE", mode)
+	t.Setenv("SSHVM_GATE_STATE", state)
+	t.Setenv("SSHVM_GATE_LIMIT", filepath.Join(group, "memory.max"))
+	script := `#!/bin/sh
+set -eu
+if [ "$3" != 0 ]; then
+  test "$(blkid -p -o value -s TYPE "$1/rootfs.ext4")" = ext4
+fi
+printf '%s' "$1" > "$SSHVM_GATE_STATE"
+case "$(cat "$SSHVM_GATE_MODE")" in
+  lower) echo $((($2 - 1) * 1048576)) > "$SSHVM_GATE_LIMIT" ;;
+  exact) echo $(($2 * 1048576)) > "$SSHVM_GATE_LIMIT" ;;
+  cover) mount --bind "$SSHVM_GATE_MODE" "$SSHVM_GATE_LIMIT" ;;
+esac
+`
+	if err := os.WriteFile(gate, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, disk := range []uint64{512, 0} {
+		t.Run(fmt.Sprintf("disk-%d", disk), func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(group, "memory.max"), []byte("max"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			mem := uint64(769)
+			if disk == 0 {
+				mem = 0
+			}
+			svc, err := launchService(t, ctx, launcher, kernel, image, home, disk, mem, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			modes := []string{"lower"}
+			if os.Getenv("SSHVM_TEST_CGROUP_MOUNTS") == "1" {
+				modes = append(modes, "cover")
+			}
+			for _, action := range modes {
+				if err := os.WriteFile(mode, []byte(action), 0600); err != nil {
+					t.Fatal(err)
+				}
+				conn, err := net.DialTimeout("tcp", svc.address, time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				var buf [1]byte
+				n, readErr := conn.Read(buf[:])
+				conn.Close()
+				if action == "cover" {
+					if err := unix.Unmount(filepath.Join(group, "memory.max"), 0); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if n != 0 || readErr == nil {
+					t.Fatal("backend admitted a rejected allocation")
+				}
+				if _, err := os.Stat(launches); !os.IsNotExist(err) {
+					t.Fatal("backend invoked after final ceiling change")
+				}
+				name, err := os.ReadFile(state)
+				if err != nil || observedStatePath(string(name)) == "" {
+					t.Fatal("worker never reached the prepared boundary", err)
+				}
+				if _, err := os.Stat(string(name)); !os.IsNotExist(err) {
+					t.Fatal("private worker state survived rejection", err)
+				}
+				want := fmt.Sprintf("requires %d MiB, effective maximum %d MiB", max(mem, 512), max(mem, 512)-1)
+				if action == "cover" {
+					want = "covered by another mount"
+				}
+				logs, err := os.ReadFile(svc.logPath)
+				if err != nil || !strings.Contains(string(logs), want) {
+					t.Fatalf("missing late admission diagnostic %q: %s, %v", want, logs, err)
+				}
+				if err := os.WriteFile(filepath.Join(group, "memory.max"), []byte("max"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(mode, []byte("exact"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			svc.connect(t).Close()
+			b, err := os.ReadFile(launches)
+			if err != nil || string(b) != "launched\n" {
+				t.Fatal("expected one exact-fit backend launch", err)
+			}
+			if err := os.Remove(launches); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

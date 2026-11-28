@@ -93,6 +93,10 @@ func runWorkerVM(ctx context.Context, dir, kernel string, initrd *os.File, rootf
 	// Linux ties the parent-death signal to the calling thread.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+	// Disk formatting may outlast a change to the worker's cgroup limit.
+	if _, err := resources.resolve(size); err != nil {
+		return err
+	}
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
