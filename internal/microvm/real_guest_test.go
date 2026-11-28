@@ -69,7 +69,7 @@ func TestRealGuestSessions(t *testing.T) {
 		disk uint64
 	}{{"ext4", 1024}, {"ram", 0}} {
 		t.Run(mode.name, func(t *testing.T) {
-			svc, err := launchService(t, ctx, binary, kernel, fixture, t.TempDir(), mode.disk, 768, 1)
+			svc, err := launchService(t, ctx, binary, kernel, fixture, t.TempDir(), mode.disk, 768, 2)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -84,6 +84,9 @@ func TestRealGuestSessions(t *testing.T) {
 					t.Fatalf("explicit RAM mount: %s, %v", space, err)
 				}
 			}
+			t.Run("writable-root-isolation", func(t *testing.T) {
+				checkWritableRootIsolation(t, client, svc.connect(t))
+			})
 		})
 	}
 	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
@@ -808,6 +811,35 @@ func realGuestCommand(client *ssh.Client, command string) (string, error) {
 	defer session.Close()
 	output, err := session.CombinedOutput(command)
 	return strings.TrimSpace(string(output)), err
+}
+
+func checkWritableRootIsolation(t *testing.T, a, b *ssh.Client) {
+	t.Helper()
+	marker := fmt.Sprintf("isolation-%d", time.Now().UnixNano())
+	check := func(client *ssh.Client, command, want string) {
+		t.Helper()
+		channel, err := client.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer channel.Close()
+		out, err := channel.CombinedOutput(command)
+		if err != nil || string(out) != want {
+			t.Fatalf("command %q returned %q, want %q, error %v", command, out, want, err)
+		}
+	}
+	home := "cd /home/shell && test \"$(id -u)\" = 1000 && "
+	read := home + "cat " + marker
+	check(a, home+"printf first > "+marker, "")
+	check(a, read, "first")
+	check(b, home+"touch "+marker+".probe && test ! -e "+marker+" && test ! -L "+marker, "")
+	check(b, home+"printf second > "+marker, "")
+	check(a, read, "first")
+	check(b, read, "second")
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check(b, read, "second")
 }
 
 func checkRealGuest(t *testing.T, client *ssh.Client) {
