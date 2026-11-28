@@ -174,21 +174,26 @@ func TestRealGuestSessions(t *testing.T) {
 			{"dangling", "absent", "", 0777, false}, {"cycle", "sh", "", 0777, false},
 			{"missing-interpreter", "", "#!/missing-interpreter\n", 0755, false},
 			{"denied", "", "#!/bin/busybox sh\nexit 0\n", 0700, false},
-			{"stalled", "", "#!/bin/busybox sh\nexec sleep 15\n", 0755, false},
+			{"stalled", "", "#!/bin/busybox sh\nsleep 15 & wait\n", 0755, false},
+			{"always-success", "", "#!/bin/busybox sh\nexit 0\n", 0755, false},
+			{"wrong-marker", "", "#!/bin/busybox sh\nprintf wrong\nexit 37\n", 0755, false},
+			{"wrong-status", "", "#!/bin/busybox sh\nprintf sshvm-ready\nexit 0\n", 0755, false},
+			{"excess-output", "", "#!/bin/busybox sh\nprintf sshvm-ready-extra\nexit 37\n", 0755, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				reference := shellFixture(t, ctx, base, tc.target, tc.script, tc.mode)
-				disks := []uint64{0}
-				if tc.name == "dangling" {
-					disks = append(disks, 512)
-				}
-				for _, disk := range disks {
+				for _, disk := range []uint64{0, 512} {
 					svc, err := startPackagedService(t, ctx, binary, kernel, reference, disk)
 					if err != nil {
 						t.Fatal(err)
 					}
 					if tc.valid {
-						svc.connect(t)
+						client := svc.connect(t)
+						out, err := realGuestCommand(client, "id -u")
+						client.Close()
+						if err != nil || out != "1000" {
+							t.Fatalf("login account command: %q, %v", out, err)
+						}
 						continue
 					}
 					for attempt := 1; attempt <= 2; attempt++ {

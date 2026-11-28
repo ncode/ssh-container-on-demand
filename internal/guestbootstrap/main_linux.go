@@ -255,13 +255,36 @@ func prepareGuest(account guestconfig.Account, serial *os.File) error {
 	if err := provisionGuestAccount(guestRoot, account); err != nil {
 		return err
 	}
+	if err := verifyLoginShell(account); err != nil {
+		return fmt.Errorf("OCI image has no usable /bin/sh for login account: %w", err)
+	}
+	return nil
+}
+
+func verifyLoginShell(account guestconfig.Account) error {
+	const marker = "sshvm-ready"
+	const status = 37
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	probe := guestShell(ctx, account, "-c", ":")
+	probe := guestShell(ctx, account, "-c", fmt.Sprintf("printf %s; exit %d", marker, status))
 	// Ending the probe's PID namespace also reaps any descendants of the image shell.
 	probe.SysProcAttr.Cloneflags = unix.CLONE_NEWPID
-	if err := probe.Run(); err != nil {
-		return fmt.Errorf("OCI image has no usable /bin/sh for login account: %w", errors.Join(err, ctx.Err()))
+	stdout, err := probe.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := probe.Start(); err != nil {
+		return err
+	}
+	output, readErr := io.ReadAll(io.LimitReader(stdout, int64(len(marker)+1)))
+	stdout.Close()
+	runErr := probe.Wait()
+	if err := errors.Join(readErr, ctx.Err()); err != nil {
+		return err
+	}
+	var exit *exec.ExitError
+	if !errors.As(runErr, &exit) || exit.ExitCode() != status || string(output) != marker {
+		return errors.Join(errors.New("shell probe returned unexpected output or status"), runErr)
 	}
 	return nil
 }
