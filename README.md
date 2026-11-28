@@ -117,6 +117,15 @@ Connect with the SSH command from the macOS quick start.
 
 The Linux backend attaches the cached OCI archive read-only, creates private ext4 storage when configured, and relays SSH via Cloud Hypervisor's Unix socket. The guest has no NIC or host filesystem share. [Cloud Hypervisor vsock protocol](https://raw.githubusercontent.com/cloud-hypervisor/cloud-hypervisor/main/docs/vsock.md).
 
+## Upgrades and rollbacks
+
+The daemon launches a worker from its installed executable for each connection. The worker arguments and inherited file descriptors can change between releases. Use this order for both an upgrade and a rollback.
+
+1. Build or stage the target release at a separate path. Keep the current executable available for rollback.
+2. Drain active SSH connections, then stop every service using the executable. Wait for graceful shutdown to finish reaping workers. Stopping a service ends its remaining disposable sessions.
+3. Replace the installed executable and restart the service with the same configuration, service account and host-key cache.
+4. Connect using the previously trusted host key and run a command such as `id -u`. Successful authentication and the configured UID verify that the restarted daemon can launch its worker.
+
 ## Development with OpenSpec
 
 The [current specifications](openspec/specs/) describe shipped behavior. Each [proposed change](openspec/changes/) includes its rationale, design, acceptance scenarios, and implementation checklist. From the repository root, run `openspec list` to see pending work, `openspec show <change-name>` to read a proposal, and `openspec validate --all --strict` to check the specifications.
