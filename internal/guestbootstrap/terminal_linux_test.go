@@ -71,7 +71,11 @@ func TestTerminalDeliveryAfterExit(t *testing.T) {
 			cmd.WaitDelay = 50 * time.Millisecond
 			var input sync.WaitGroup
 			done := make(chan error, 1)
-			go func() { done <- runTerminal(ctx, ch, cmd, term, &input) }()
+			wait, err := startSession(ctx, ch, cmd, term, &input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			go func() { done <- wait() }()
 			select {
 			case <-ch.blocked:
 			case <-time.After(2 * time.Second):

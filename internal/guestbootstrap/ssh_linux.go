@@ -65,8 +65,22 @@ type guestTerminal struct {
 type terminalWindow struct{ Width, Height, PixelWidth, PixelHeight uint32 }
 
 func (t *guestTerminal) resize(w terminalWindow) error {
-	size := windowSize(w)
 	return terminalControl(t.master, func(fd int) error {
+		size, err := unix.IoctlGetWinsize(fd, unix.TIOCGWINSZ)
+		if err != nil {
+			return err
+		}
+		apply := func(field *uint16, value uint32, fallback uint16) {
+			if value > 0 && value <= 65535 {
+				*field = uint16(value)
+			} else if *field == 0 {
+				*field = fallback
+			}
+		}
+		apply(&size.Col, w.Width, 80)
+		apply(&size.Row, w.Height, 24)
+		apply(&size.Xpixel, w.PixelWidth, 0)
+		apply(&size.Ypixel, w.PixelHeight, 0)
 		return unix.IoctlSetWinsize(fd, unix.TIOCSWINSZ, size)
 	})
 }
@@ -130,7 +144,7 @@ func handleSessionChannel(parent context.Context, ch ssh.NewChannel, account gue
 			}
 		case "window-change":
 			var size terminalWindow
-			ok = term != nil && ssh.Unmarshal(req.Payload, &size) == nil && size.Width > 0 && size.Height > 0 && term.resize(size) == nil
+			ok = term != nil && ssh.Unmarshal(req.Payload, &size) == nil && term.resize(size) == nil
 		case "shell", "exec":
 			if started {
 				break
@@ -145,9 +159,15 @@ func handleSessionChannel(parent context.Context, ch ssh.NewChannel, account gue
 			} else if len(req.Payload) != 0 {
 				break
 			}
+			cmd := guestShell(context.Background(), account, args...)
+			var input sync.WaitGroup
+			wait, err := startSession(ctx, session, cmd, term, &input)
+			if err != nil {
+				break
+			}
 			started = true
 			req.Reply(true, nil)
-			go serveSession(ctx, session, account, args, term)
+			go finishSession(session, wait, &input)
 			continue
 		}
 		req.Reply(ok, nil)
@@ -167,34 +187,105 @@ func guestShell(ctx context.Context, account guestconfig.Account, args ...string
 	return cmd
 }
 
-func serveSession(ctx context.Context, session ssh.Channel, account guestconfig.Account, args []string, term *guestTerminal) {
-	var inputRelay sync.WaitGroup
-	defer func() {
-		session.Close()
-		inputRelay.Wait()
-	}()
-	cmd := guestShell(context.Background(), account, args...)
-	var err error
+// Start synchronously so the SSH request reply reflects fork/exec and chdir.
+func startSession(ctx context.Context, session ssh.Channel, cmd *exec.Cmd, term *guestTerminal, inputRelay *sync.WaitGroup) (func() error, error) {
 	if term != nil {
-		defer term.close()
 		cmd.Env = append(cmd.Env, "TERM="+term.name)
-		err = runTerminal(ctx, session, cmd, term, &inputRelay)
-	} else {
-		cmd.Stdout, cmd.Stderr = session, session.Stderr()
-		var input io.WriteCloser
-		input, err = cmd.StdinPipe()
-		if err == nil {
-			defer input.Close()
-			err = cmd.Start()
-			if err == nil {
-				go func() {
-					_, _ = io.Copy(input, session)
-					input.Close()
-				}()
-				err = waitSession(ctx, cmd, nil)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = term.slave, term.slave, term.slave
+		cmd.SysProcAttr.Setctty = true
+		if err := cmd.Start(); err != nil {
+			return nil, err
+		}
+		term.slave.Close()
+		return func() error {
+			defer term.close()
+			return runTerminal(ctx, session, cmd, term, inputRelay)
+		}, nil
+	}
+
+	out, stdout, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	defer stdout.Close()
+	diag, stderr, err := os.Pipe()
+	if err != nil {
+		out.Close()
+		return nil, err
+	}
+	defer stderr.Close()
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	input, err := cmd.StdinPipe()
+	if err == nil {
+		err = cmd.Start()
+	}
+	if err != nil {
+		out.Close()
+		diag.Close()
+		return nil, err
+	}
+	return func() error {
+		defer out.Close()
+		defer diag.Close()
+		inputRelay.Go(func() { _, _ = io.Copy(input, session); input.Close() })
+		exited := make(chan struct{})
+		delivered := make(chan error, 2)
+		go func() { delivered <- relayPipeOutput(out, session, exited) }()
+		go func() { delivered <- relayPipeOutput(diag, session.Stderr(), exited) }()
+		err := waitSession(ctx, cmd, nil)
+		// Wake reads if a descendant still owns a writer. Both deadlines precede the drain signal.
+		deadline := time.Now().Add(cmd.WaitDelay)
+		for _, f := range []*os.File{out, diag} {
+			if e := f.SetReadDeadline(deadline); e != nil {
+				f.Close()
+				err = errors.Join(err, e)
 			}
 		}
+		close(exited)
+		return errors.Join(err, <-delivered, <-delivered)
+	}, nil
+}
+
+func relayPipeOutput(pipe *os.File, dst io.Writer, exited <-chan struct{}) error {
+	var buf [32 << 10]byte
+	for {
+		select {
+		case <-exited:
+			// Only this goroutine reads the pipe. Deliver its queued tail even if SSH credit arrives later.
+			var queued int
+			err := terminalControl(pipe, func(fd int) error {
+				var err error
+				queued, err = unix.IoctlGetInt(fd, unix.TIOCINQ)
+				return err
+			})
+			if err != nil {
+				return err
+			}
+			if err := pipe.SetReadDeadline(time.Time{}); err != nil {
+				return err
+			}
+			_, err = io.CopyN(dst, pipe, int64(queued))
+			return err
+		default:
+		}
+		n, err := pipe.Read(buf[:])
+		if n > 0 {
+			if _, e := dst.Write(buf[:n]); e != nil {
+				return e
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+			return err
+		}
 	}
+}
+
+func finishSession(session ssh.Channel, wait func() error, inputRelay *sync.WaitGroup) {
+	defer func() { session.Close(); inputRelay.Wait() }()
+	err := wait()
 	status := uint32(0)
 	if err != nil {
 		var exit *exec.ExitError
@@ -209,13 +300,7 @@ func serveSession(ctx context.Context, session ssh.Channel, account guestconfig.
 }
 
 func runTerminal(ctx context.Context, session ssh.Channel, cmd *exec.Cmd, term *guestTerminal, inputRelay *sync.WaitGroup) error {
-	master, slave := term.master, term.slave
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
-	cmd.SysProcAttr.Setctty = true
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	slave.Close()
+	master := term.master
 	exited := make(chan struct{})
 	delivered := make(chan error, 1)
 	go func() { delivered <- relayTerminalOutput(master, session, exited, cmd.WaitDelay) }()
@@ -347,21 +432,5 @@ func waitSession(ctx context.Context, cmd *exec.Cmd, terminal *os.File) error {
 	if !stop() {
 		<-stopped
 	}
-	waitErr := cmd.Wait()
-	if waitErr == exec.ErrWaitDelay && cmd.ProcessState.Success() {
-		// A descendant holding an output pipe cannot change the direct child's status.
-		waitErr = nil
-	}
-	return errors.Join(err, waitErr)
-}
-
-func windowSize(window terminalWindow) *unix.Winsize {
-	height, width := window.Height, window.Width
-	if height == 0 || height > 65535 {
-		height = 24
-	}
-	if width == 0 || width > 65535 {
-		width = 80
-	}
-	return &unix.Winsize{Row: uint16(height), Col: uint16(width)}
+	return errors.Join(err, cmd.Wait())
 }

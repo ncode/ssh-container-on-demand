@@ -22,6 +22,14 @@ func main() {
 
 func probe() error {
 	if len(os.Args) == 2 {
+		if os.Args[1] == "size" {
+			size, err := unix.IoctlGetWinsize(1, unix.TIOCGWINSZ)
+			if err != nil {
+				return err
+			}
+			fmt.Println(size.Col, size.Row, size.Xpixel, size.Ypixel)
+			return nil
+		}
 		if os.Args[1] == "foreground" {
 			return foreground()
 		}

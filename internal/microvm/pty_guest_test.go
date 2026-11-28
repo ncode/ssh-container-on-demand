@@ -17,9 +17,11 @@ import (
 
 func checkTerminalDrain(t *testing.T, client *ssh.Client) {
 	t.Helper()
+	t.Run("partial-resize", func(t *testing.T) { checkPartialResize(t, client) })
+	t.Run("startup-reply", func(t *testing.T) { checkStartupReply(t, client) })
 	t.Run("pty-channel-requests", func(t *testing.T) { checkChannelRequests(t, client) })
 	checkPTYRequests(t, client)
-	checkSlowTerminalReader(t, client)
+	checkSlowSessionReader(t, client)
 	for _, scenario := range []string{"0", "23", "close-after-exit", "close-running", "resize"} {
 		t.Run("pty-"+scenario, func(t *testing.T) {
 			s, err := client.NewSession()
@@ -234,28 +236,38 @@ func checkPTYRequests(t *testing.T, client *ssh.Client) {
 	}
 }
 
-func checkSlowTerminalReader(t *testing.T, client *ssh.Client) {
+func checkSlowSessionReader(t *testing.T, client *ssh.Client) {
 	// Fill x/crypto/ssh's 2 MiB receive window without issuing window adjustments.
 	const window = 2 << 20
 	for _, tc := range []struct {
 		name, mode, suffix string
 		code               int
-	}{{"raw", "-opost", "end\n", 0}, {"cooked", "opost onlcr", "end\r\n", 23}, {"close", "-opost", "", 0}} {
-		t.Run("pty-slow-"+tc.name, func(t *testing.T) {
+	}{{"raw", "-opost", "end\n", 0}, {"cooked", "opost onlcr", "end\r\n", 23}, {"close", "-opost", "", 0}, {"stdout", "", "end\n", 0}, {"stderr", "", "end\n", 23}, {"pipe-close", "", "", 0}} {
+		t.Run("slow-reader-"+tc.name, func(t *testing.T) {
 			s, err := client.NewSession()
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer s.Close()
-			if err := s.RequestPty("xterm", 24, 80, nil); err != nil {
-				t.Fatal(err)
+			var out io.Reader
+			setup := ""
+			if tc.mode != "" {
+				if err := s.RequestPty("xterm", 24, 80, nil); err != nil {
+					t.Fatal(err)
+				}
+				setup = "stty " + tc.mode + " && "
 			}
-			out, err := s.StdoutPipe()
+			if tc.name == "stderr" {
+				out, err = s.StderrPipe()
+				setup = "exec 1>&2; "
+			} else {
+				out, err = s.StdoutPipe()
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
 			pidFile := "slow-" + tc.name + ".pid"
-			command := fmt.Sprintf("stty %s && echo $$ > %s && head -c %d /dev/zero && printf 'end\\n'; exit %d", tc.mode, pidFile, window+512, tc.code)
+			command := fmt.Sprintf("%secho $$ > %s && head -c %d /dev/zero && sleep 0.1 && printf 'end\\n'; exit %d", setup, pidFile, window+512, tc.code)
 			if err := s.Start(command); err != nil {
 				t.Fatal(err)
 			}
@@ -264,7 +276,7 @@ func checkSlowTerminalReader(t *testing.T, client *ssh.Client) {
 				t.Fatal("direct shell failed to exit with credit withheld", err)
 			}
 			time.Sleep(1200 * time.Millisecond)
-			if tc.name == "close" {
+			if tc.name == "close" || tc.name == "pipe-close" {
 				s.Close()
 				if out, err := realGuestCommand(client, "echo alive"); err != nil || out != "alive" {
 					t.Fatal("sibling channel failed", err)
@@ -274,7 +286,7 @@ func checkSlowTerminalReader(t *testing.T, client *ssh.Client) {
 			got, err := io.ReadAll(out)
 			want := append(make([]byte, window+512), tc.suffix...)
 			if err != nil || !bytes.Equal(got, want) {
-				t.Fatalf("received %d bytes, expected %d exact terminal bytes: %v", len(got), len(want), err)
+				t.Fatalf("received %d bytes, expected %d exact output bytes: %v", len(got), len(want), err)
 			}
 			err = s.Wait()
 			if tc.code != 0 {
@@ -379,5 +391,105 @@ func checkChannelRequests(t *testing.T, client *ssh.Client) {
 	}
 	if out, err := env.Output(`test -z "${SSHVM_REQUESTED+x}${SSH_AUTH_SOCK+x}" && echo clean`); err != nil || string(out) != "clean\n" {
 		t.Fatalf("unsupported requests changed session: %q, %v", out, err)
+	}
+}
+
+func checkStartupReply(t *testing.T, client *ssh.Client) {
+	restore, err := client.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restore.Close()
+	input, err := restore.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready, err := restore.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restore.Start(`chmod 000 "$HOME" && echo ready && read go; chmod 0750 "$HOME"`); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := bufio.NewReader(ready).ReadString('\n'); line != "ready\n" || err != nil {
+		t.Fatal(line, err)
+	}
+	defer func() {
+		io.WriteString(input, "go\n")
+		input.Close()
+		if err := restore.Wait(); err != nil {
+			t.Error(err)
+		}
+		if out, err := realGuestCommand(client, "echo alive"); err != nil || out != "alive" {
+			t.Error(out, err)
+		}
+	}()
+	for _, tty := range []bool{false, true} {
+		for _, shell := range []bool{false, true} {
+			s, err := client.NewSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tty {
+				if err := s.RequestPty("xterm", 24, 80, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if shell {
+				err = s.Shell()
+			} else {
+				err = s.Start("true")
+			}
+			s.Close()
+			if err == nil {
+				t.Errorf("unusable working directory acknowledged: pty=%t shell=%t", tty, shell)
+			}
+		}
+	}
+}
+
+func checkPartialResize(t *testing.T, client *ssh.Client) {
+	s, err := client.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.RequestPty("xterm", 24, 80, ssh.TerminalModes{ssh.ECHO: 0, ssh.OPOST: 0}); err != nil {
+		t.Fatal(err)
+	}
+	update := func(w, h, x, y uint32) {
+		t.Helper()
+		ok, err := s.SendRequest("window-change", true, ssh.Marshal(struct{ W, H, X, Y uint32 }{w, h, x, y}))
+		if err != nil || !ok {
+			t.Fatalf("window-change rejected: %t, %v", ok, err)
+		}
+	}
+	update(0, 30, 400, 300)
+	input, err := s.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := s.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start("/bin/sshvm-pty-probe size; read go; exec /bin/sshvm-pty-probe size"); err != nil {
+		t.Fatal(err)
+	}
+	r := bufio.NewReader(output)
+	check := func(want string) {
+		t.Helper()
+		if got, err := r.ReadString('\n'); got != want || err != nil {
+			t.Fatalf("window size %q, want %q: %v", got, want, err)
+		}
+	}
+	check("80 30 400 300\n")
+	update(100, 0, 600, 0)
+	if _, err := io.WriteString(input, "go\n"); err != nil {
+		t.Fatal(err)
+	}
+	check("100 30 600 300\n")
+	if err := s.Wait(); err != nil {
+		t.Fatal(err)
 	}
 }
