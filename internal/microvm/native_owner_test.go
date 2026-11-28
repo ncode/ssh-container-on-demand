@@ -1,0 +1,179 @@
+//go:build linux || (darwin && cgo)
+
+package microvm
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestUnlinkedStateWithLiveOwner(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	disk := filepath.Join(dir, "disk")
+	if err := os.WriteFile(disk, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", "-c", `exec 3<"$1"; echo ready; exec sleep 30`, "sh", disk)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	if !bufio.NewScanner(stdout).Scan() {
+		t.Fatal("fixture did not acquire resource")
+	}
+	owner, err := observePID(cmd.Process.Pid)
+	if err != nil || owner.start == 0 {
+		t.Fatal("no process identity", err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	guest := observedGuest{state: dir, backend: owner}
+	if err := guest.waitUntil(time.Now().Add(50 * time.Millisecond)); err == nil {
+		t.Fatal("live owner passed after unlink")
+	}
+	reused := guest
+	reused.backend.start++
+	if err := reused.waitUntil(time.Now().Add(time.Second)); err != nil {
+		t.Fatal("PID reused by another process", err)
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Wait()
+	if err := guest.waitUntil(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type processID struct {
+	pid   int
+	start uint64
+}
+type observedGuest struct {
+	state           string
+	worker, backend processID
+}
+
+func (p processID) alive() (bool, error) {
+	if p.pid == 0 {
+		return false, nil
+	}
+	current, err := observePID(p.pid)
+	return current == p, err
+}
+
+func (g observedGuest) waitUntil(deadline time.Time) error {
+	for {
+		worker, err := g.worker.alive()
+		if err != nil {
+			return err
+		}
+		backend, err := g.backend.alive()
+		if err != nil {
+			return err
+		}
+		_, err = os.Lstat(g.state)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		state := err == nil
+		if !worker && !backend && !state {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("guest teardown outstanding: worker=%t backend=%t state=%t", worker, backend, state)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func findChild(ctx context.Context, parent int, match func([]string) string) (int, string, error) {
+	out, err := exec.CommandContext(ctx, "ps", "-axww", "-o", "pid=,ppid=,command=").Output()
+	if err != nil {
+		return 0, "", err
+	}
+	for line := range strings.SplitSeq(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 || fields[1] != strconv.Itoa(parent) {
+			continue
+		}
+		if value := match(fields[2:]); value != "" {
+			pid, err := strconv.Atoi(fields[0])
+			return pid, value, err
+		}
+	}
+	return 0, "", nil
+}
+
+// Each observed service owns one connection, so its direct child identifies the worker before SSH.
+func observeGuest(t *testing.T, s *packagedService) (net.Conn, *observedGuest) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", s.address, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := new(observedGuest)
+	t.Cleanup(func() {
+		conn.Close()
+		if g.state != "" {
+			if err := g.waitUntil(time.Now().Add(5 * time.Second)); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for g.backend.start == 0 {
+		if ctx.Err() != nil {
+			t.Fatalf("guest allocation not observed (worker captured=%t)", g.worker.start != 0)
+		}
+		if g.worker.start == 0 {
+			pid, state, err := findChild(ctx, s.cmd.Process.Pid, func(args []string) string {
+				for i, arg := range args[:len(args)-1] {
+					state := args[i+1]
+					if arg == WorkerCommand && filepath.Dir(state) == "/tmp" && strings.HasPrefix(filepath.Base(state), stateDirPrefix) {
+						return state
+					}
+				}
+				return ""
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pid != 0 {
+				g.state = state
+				g.worker, err = observePID(pid)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if g.worker.start != 0 {
+			g.backend, err = nativeBackend(ctx, *g)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if g.backend.start == 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	return conn, g
+}

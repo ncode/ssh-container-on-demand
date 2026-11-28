@@ -120,31 +120,7 @@ func TestRealGuestSessions(t *testing.T) {
 			{"stalled", "", "#!/bin/busybox sh\nexec sleep 15\n", 0755, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				var raw bytes.Buffer
-				w := tar.NewWriter(&raw)
-				h := tar.Header{Name: "bin/sh", Mode: tc.mode, Size: int64(len(tc.script))}
-				if tc.target != "" {
-					h.Typeflag = tar.TypeSymlink
-					h.Linkname = tc.target
-				}
-				if err := w.WriteHeader(&h); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := io.WriteString(w, tc.script); err != nil {
-					t.Fatal(err)
-				}
-				if err := w.Close(); err != nil {
-					t.Fatal(err)
-				}
-				l, err := tarball.LayerFromReader(&raw)
-				if err != nil {
-					t.Fatal(err)
-				}
-				img, err := mutate.AppendLayers(base, l)
-				if err != nil {
-					t.Fatal(err)
-				}
-				reference := publishGuestImage(t, ctx, img)
+				reference := shellFixture(t, ctx, base, tc.target, tc.script, tc.mode)
 				disks := []uint64{0}
 				if tc.name == "dangling" {
 					disks = append(disks, 512)
@@ -188,6 +164,35 @@ func TestRealGuestSessions(t *testing.T) {
 	})
 }
 
+func shellFixture(t *testing.T, ctx context.Context, base v1.Image, target, script string, mode int64) string {
+	t.Helper()
+	var raw bytes.Buffer
+	w := tar.NewWriter(&raw)
+	h := tar.Header{Name: "bin/sh", Mode: mode, Size: int64(len(script))}
+	if target != "" {
+		h.Typeflag = tar.TypeSymlink
+		h.Linkname = target
+	}
+	if err := w.WriteHeader(&h); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(w, script); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	l, err := tarball.LayerFromReader(&raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := mutate.AppendLayers(base, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return publishGuestImage(t, ctx, img)
+}
+
 func testArchiveLifetime(t *testing.T, ctx context.Context, binary, kernel, image string) {
 	home := t.TempDir()
 	start := func(t *testing.T, disk uint64, slots int) *packagedService {
@@ -212,63 +217,72 @@ func testArchiveLifetime(t *testing.T, ctx context.Context, binary, kernel, imag
 	active := survivor.authenticate(t, first)
 	peer := survivor.authenticate(t, second)
 	peer.Close()
-	for _, phase := range []string{"idle", "boot", "relay"} {
+	for _, phase := range []string{"idle", "boot", "relay", "interrupted-authentication"} {
 		t.Run(phase, func(t *testing.T) {
-			s := start(t, 512, 1)
-			s.sshConfig.HostKeyCallback = survivor.sshConfig.HostKeyCallback
-			var state string
-			switch phase {
-			case "boot":
-				socket(t, s)
-				// Identify this server's child without inspecting unrelated state directories.
-				until := time.Now().Add(4 * time.Second)
-				for state == "" && time.Now().Before(until) {
-					out, err := exec.Command("ps", "-axo", "ppid=,command=").Output()
-					if err != nil {
-						t.Fatal(err)
-					}
-					for _, line := range strings.Split(string(out), "\n") {
-						fields := strings.Fields(line)
-						if len(fields) < 4 || fields[0] != strconv.Itoa(s.cmd.Process.Pid) {
-							continue
-						}
-						for i, field := range fields[:len(fields)-1] {
-							if field == WorkerCommand && filepath.Dir(fields[i+1]) == "/tmp" && strings.HasPrefix(filepath.Base(fields[i+1]), stateDirPrefix) {
-								state = fields[i+1]
-								break
-							}
-						}
-					}
-					if state == "" {
-						time.Sleep(5 * time.Millisecond)
-					}
-				}
-				if state == "" {
-					t.Fatal("worker never started")
-				}
-			case "relay":
-				client := s.connect(t)
-				host, err := realGuestCommand(client, "hostname")
+			selected := image
+			if phase == "boot" {
+				ref, err := name.ParseReference(image)
 				if err != nil {
 					t.Fatal(err)
 				}
-				state = filepath.Join("/tmp", stateDirPrefix+host[strings.LastIndex(host, "-")+1:])
+				base, err := remote.Image(ref, remote.WithContext(ctx))
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Hold the guest's mandatory shell probe so it cannot announce SSH readiness.
+				selected = shellFixture(t, ctx, base, "", "#!/bin/busybox sh\nexec /bin/busybox sleep 15\n", 0755)
 			}
-			if err := s.cmd.Process.Kill(); err != nil {
+			s, err := launchService(t, ctx, binary, kernel, selected, home, 512, 0, 1)
+			if err != nil {
 				t.Fatal(err)
 			}
-			s.killed = true
-			if state != "" {
-				deadline := time.Now().Add(5 * time.Second)
-				for {
-					_, err := os.Stat(state)
-					if errors.Is(err, os.ErrNotExist) {
-						break
+			s.sshConfig.HostKeyCallback = survivor.sshConfig.HostKeyCallback
+			var guest *observedGuest
+			if phase != "idle" {
+				var conn net.Conn
+				conn, guest = observeGuest(t, s)
+				switch phase {
+				case "relay":
+					client := s.authenticate(t, conn)
+					if out, err := realGuestCommand(client, "echo connected"); err != nil || out != "connected" {
+						t.Fatalf("relay command: %s %v", out, err)
 					}
-					if err != nil || time.Now().After(deadline) {
-						t.Fatalf("crashed service left worker state: %v", err)
+				case "interrupted-authentication":
+					config := *s.sshConfig
+					config.HostKeyCallback = func(string, net.Addr, ssh.PublicKey) error { return errors.New("test interrupted authentication") }
+					conn.SetDeadline(time.Now().Add(8 * time.Second))
+					transport, _, _, err := ssh.NewClientConn(conn, s.address, &config)
+					if err == nil {
+						transport.Close()
+						t.Fatal("interrupted login authenticated")
 					}
-					time.Sleep(20 * time.Millisecond)
+					if !strings.Contains(err.Error(), "test interrupted authentication") {
+						t.Fatalf("unexpected authentication error: %v", err)
+					}
+					conn.Close()
+					if err := guest.waitUntil(time.Now().Add(5 * time.Second)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if phase != "interrupted-authentication" {
+				if guest != nil {
+					live, err := guest.backend.alive()
+					if err != nil || !live {
+						t.Fatal("native VM exited before interruption", err)
+					}
+				}
+				interrupted := time.Now()
+				deadline := interrupted.Add(5 * time.Second)
+				if err := s.cmd.Process.Kill(); err != nil {
+					t.Fatal(err)
+				}
+				s.killed = true
+				if guest != nil {
+					if err := guest.waitUntil(deadline); err != nil {
+						t.Fatal(err)
+					}
+					t.Logf("worker, native VM owner and state released in %s", time.Since(interrupted).Round(time.Millisecond))
 				}
 			}
 			files, err := os.ReadDir(s.scratch)
@@ -532,6 +546,7 @@ func (s *packagedService) authenticate(t *testing.T, conn net.Conn) *ssh.Client 
 		t.Fatalf("SSH authentication: %v; %s", err, logs)
 	}
 	client := ssh.NewClient(transport, ch, reqs)
+	t.Cleanup(func() { client.Close() })
 	hostname, err := realGuestCommand(client, "hostname")
 	suffix := hostname[strings.LastIndex(hostname, "-")+1:]
 	if _, parseErr := strconv.ParseUint(suffix, 10, 32); err != nil || parseErr != nil {
