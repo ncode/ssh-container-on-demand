@@ -146,7 +146,7 @@ func (s *Server) serve(ctx context.Context, listener net.Listener, start func(*e
 	}
 }
 
-func (s *Server) handle(parent context.Context, client net.Conn, start func(*exec.Cmd) error) error {
+func (s *Server) handle(parent context.Context, client net.Conn, start func(*exec.Cmd) error) (result error) {
 	defer client.Close()
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
@@ -189,13 +189,30 @@ func (s *Server) handle(parent context.Context, client net.Conn, start func(*exe
 		exitErr = vm.Wait()
 		close(exited)
 	}()
-	defer func() { cancel(); <-exited }()
+	var state *workerState
+	var acknowledged bool
+	defer func() {
+		cancel()
+		<-exited
+		if state == nil {
+			return
+		}
+		defer state.root.Close()
+		if acknowledged {
+			if exitErr != nil && !errors.Is(exitErr, context.Canceled) && !errors.Is(result, exitErr) {
+				result = errors.Join(result, fmt.Errorf("microVM worker: %w", exitErr))
+			}
+			if err := removeWorkerState(state.dir, state.root, state.identity); err != nil {
+				result = errors.Join(result, fmt.Errorf("remove reaped worker state: %w", err))
+			}
+		}
+	}()
 
-	dir, err := receiveWorkerState(boot, report)
+	state, err = receiveWorkerState(boot, report)
 	if err != nil {
 		return fmt.Errorf("worker startup: %w", err)
 	}
-	serial, err := os.OpenFile(filepath.Join(dir, "serial.log"), os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	serial, err := state.root.OpenFile("serial.log", os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return fmt.Errorf("open worker diagnostics: %w", err)
 	}
@@ -206,7 +223,8 @@ func (s *Server) handle(parent context.Context, client net.Conn, start func(*exe
 	if _, err := parentWriter.Write([]byte{1}); err != nil {
 		return fmt.Errorf("acknowledge worker startup: %w", err)
 	}
-	guest, err := waitForSSH(boot, filepath.Join(dir, "ssh.sock"), exited)
+	acknowledged = true
+	guest, err := waitForSSH(boot, filepath.Join(state.dir, "ssh.sock"), exited)
 	if err != nil {
 		if errors.Is(err, errVMExited) && exitErr != nil {
 			err = fmt.Errorf("microVM worker exited before guest SSH was ready: %w", exitErr)

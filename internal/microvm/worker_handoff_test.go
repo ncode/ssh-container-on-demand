@@ -45,6 +45,39 @@ func TestWorkerHandoffFrame(t *testing.T) {
 	}
 }
 
+func TestHandoffRejectsReplacedDirectory(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", stateDirPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(dir)
+	state, err := openWorkerState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.root.Close()
+	displaced := dir + ".old"
+	if err := os.Rename(dir, displaced); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(displaced)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if err := sendWorkerState(w, state); err != nil {
+		t.Fatal(err)
+	}
+	if received, err := receiveWorkerState(t.Context(), r); err == nil {
+		received.root.Close()
+		t.Fatal("accepted a replacement directory before acknowledgement")
+	}
+}
+
 func handoffMarker(t *testing.T, scratch, name, value string) {
 	t.Helper()
 	path := filepath.Join(scratch, name)
@@ -130,9 +163,10 @@ func TestHandoffProcess(t *testing.T) {
 	parent, report := os.NewFile(3, "lifetime"), os.NewFile(4, "startup")
 	defer parent.Close()
 	defer report.Close()
-	err := runOwnedWorker(parent, func(ctx context.Context, dir string) error {
-		if phase == "ready" {
-			return sendWorkerState(report, dir)
+	err := runOwnedWorker(parent, func(ctx context.Context, state *workerState) error {
+		dir := state.dir
+		if phase == "ready" || strings.HasPrefix(phase, "ack-") {
+			return sendWorkerState(report, state)
 		}
 		if phase == "partial" || phase == "cancel" || phase == "truncated" {
 			if _, err := report.WriteString(filepath.Base(dir)); err != nil {
@@ -150,6 +184,15 @@ func TestHandoffProcess(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}, func(ctx context.Context, dir string) error {
+		if strings.HasPrefix(phase, "ack-") {
+			id, err := observePID(os.Getpid())
+			if err != nil || id.start == 0 {
+				return fmt.Errorf("read acknowledged worker identity: %v", err)
+			}
+			handoffMarker(t, scratch, "boundary", fmt.Sprintf("%d %d %s", id.pid, id.start, dir))
+			<-ctx.Done()
+			return ctx.Err()
+		}
 		if phase != "ready" {
 			return errors.New("backend started before handoff")
 		}
@@ -189,7 +232,7 @@ func TestWorkerHandoffLifecycle(t *testing.T) { checkWorkerHandoff(t, "", nil) }
 
 func checkWorkerHandoff(t *testing.T, image string, independent func(*testing.T)) {
 	t.Helper()
-	for _, phase := range []string{"before-spawn", "after-create", "partial", "exec-failure", "truncated", "cancel", "replacement"} {
+	for _, phase := range []string{"before-spawn", "after-create", "partial", "exec-failure", "truncated", "cancel", "replacement", "ack-normal", "ack-kill", "ack-replacement"} {
 		t.Run(phase, func(t *testing.T) {
 			scratch := t.TempDir()
 			p := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestHandoffProcess$")
@@ -239,7 +282,22 @@ func checkWorkerHandoff(t *testing.T, image string, independent func(*testing.T)
 					t.Fatalf("unexpected worker state %q", event)
 				}
 			}
-			if phase == "replacement" {
+			original := g.state
+			if strings.HasPrefix(phase, "ack-") {
+				owned, err := openWorkerState(original)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					defer owned.root.Close()
+					if t.Failed() {
+						if err := removeWorkerState(original, owned.root, owned.identity); err != nil {
+							t.Error(err)
+						}
+					}
+				})
+			}
+			if phase == "replacement" || phase == "ack-replacement" {
 				dir := g.state
 				if err := os.Rename(dir, dir+".moved"); err != nil {
 					t.Fatal(err)
@@ -266,6 +324,10 @@ func checkWorkerHandoff(t *testing.T, image string, independent func(*testing.T)
 					t.Fatal(err)
 				}
 				p.Wait()
+			case "ack-kill", "ack-replacement":
+				if err := terminateOwner(g.worker); err != nil {
+					t.Fatal(err)
+				}
 			case "truncated", "exec-failure":
 				var b [1]byte
 				if _, err := conn.Read(b[:]); !errors.Is(err, io.EOF) {
@@ -291,6 +353,11 @@ func checkWorkerHandoff(t *testing.T, image string, independent func(*testing.T)
 						t.Fatal("next connection did not acquire released slot")
 					}
 					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			if phase == "ack-replacement" {
+				if entries, err := os.ReadDir(original + ".moved"); err != nil || len(entries) != 0 {
+					t.Fatalf("contents of displaced original remain: %v, %v", entries, err)
 				}
 			}
 			if independent != nil {

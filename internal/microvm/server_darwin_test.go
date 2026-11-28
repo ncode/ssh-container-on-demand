@@ -156,7 +156,7 @@ func TestMicroVMWorkerHelper(t *testing.T) {
 	defer parent.Close()
 	report := os.NewFile(4, "worker-startup")
 	defer report.Close()
-	err := runOwnedWorker(parent, func(_ context.Context, dir string) error { return sendWorkerState(report, dir) }, func(ctx context.Context, dir string) error {
+	err := runOwnedWorker(parent, func(_ context.Context, state *workerState) error { return sendWorkerState(report, state) }, func(ctx context.Context, dir string) error {
 		boot := os.NewFile(5, "initramfs")
 		defer boot.Close()
 		fixture := make([]byte, 12)

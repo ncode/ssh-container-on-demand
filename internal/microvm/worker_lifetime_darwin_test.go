@@ -144,21 +144,22 @@ func TestWorkerLifetimeHelper(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		dir, err := receiveWorkerState(t.Context(), report)
+		owned, err := receiveWorkerState(t.Context(), report)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, err := writer.Write([]byte{1}); err != nil {
 			t.Fatal(err)
 		}
-		fmt.Fprintln(os.Stdout, child.Process.Pid, dir)
+		defer owned.root.Close()
+		fmt.Fprintln(os.Stdout, child.Process.Pid, owned.dir)
 		_ = child.Wait()
 		return
 	}
 	parent, state := os.NewFile(3, "parent-lifetime"), os.NewFile(4, "worker-state")
 	defer parent.Close()
 	defer state.Close()
-	if err := runOwnedWorker(parent, func(_ context.Context, dir string) error { return sendWorkerState(state, dir) }, func(ctx context.Context, dir string) error {
+	if err := runOwnedWorker(parent, func(_ context.Context, owned *workerState) error { return sendWorkerState(state, owned) }, func(ctx context.Context, dir string) error {
 		if err := os.WriteFile(filepath.Join(dir, "rootfs.ext4"), nil, 0600); err != nil {
 			return err
 		}

@@ -30,11 +30,11 @@ func RunWorker(kernel, rootfs string, resources Resources) error {
 	defer report.Close()
 	initrd := os.NewFile(5, "initramfs")
 	defer initrd.Close()
-	err := runOwnedWorker(parent, func(_ context.Context, dir string) error {
+	err := runOwnedWorker(parent, func(_ context.Context, state *workerState) error {
 		if info, err := initrd.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 			return errors.New("worker requires an inherited initramfs")
 		}
-		return sendWorkerState(report, dir)
+		return sendWorkerState(report, state)
 	}, func(ctx context.Context, dir string) error {
 		hostname := vmHostname(strings.TrimPrefix(filepath.Base(dir), stateDirPrefix))
 		return runWorkerVM(ctx, dir, kernel, initrd, rootfs, resources, hostname)
@@ -50,37 +50,71 @@ func RunWorker(kernel, rootfs string, resources Resources) error {
 	return err
 }
 
-func sendWorkerState(report *os.File, dir string) error {
-	_, err := fmt.Fprintln(report, filepath.Base(dir))
+type workerState struct {
+	dir      string
+	root     *os.Root
+	identity os.FileInfo
+}
+
+func openWorkerState(dir string) (*workerState, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	info, err := root.Stat(".")
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	return &workerState{dir, root, info}, nil
+}
+
+func (s *workerState) fileID() string {
+	stat := s.identity.Sys().(*syscall.Stat_t)
+	return fmt.Sprintf("%d:%d", stat.Dev, stat.Ino)
+}
+
+func sendWorkerState(report *os.File, state *workerState) error {
+	_, err := fmt.Fprintln(report, filepath.Base(state.dir), state.fileID())
 	return errors.Join(err, report.Close())
 }
 
-func receiveWorkerState(ctx context.Context, report *os.File) (string, error) {
+func receiveWorkerState(ctx context.Context, report *os.File) (*workerState, error) {
 	stop := context.AfterFunc(ctx, func() { report.Close() })
 	defer stop()
 	data, err := io.ReadAll(io.LimitReader(report, handoffLimit+1))
 	if ctx.Err() != nil {
-		return "", ctx.Err()
+		return nil, ctx.Err()
 	}
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	frame, ok := strings.CutSuffix(string(data), "\n")
 	if !ok || len(data) > handoffLimit {
-		return "", errors.New("incomplete worker startup response")
+		return nil, errors.New("incomplete worker startup response")
 	}
 	if cause, ok := strings.CutPrefix(frame, "!"); ok {
-		return "", errors.New(cause)
+		return nil, errors.New(cause)
 	}
-	suffix, ok := strings.CutPrefix(frame, stateDirPrefix)
+	name, id, _ := strings.Cut(frame, " ")
+	suffix, ok := strings.CutPrefix(name, stateDirPrefix)
 	n, err := strconv.ParseUint(suffix, 10, 32)
 	if !ok || err != nil || strconv.FormatUint(n, 10) != suffix {
-		return "", errors.New("invalid worker state name")
+		return nil, errors.New("invalid worker state name")
 	}
-	return filepath.Join("/tmp", frame), nil
+	state, err := openWorkerState(filepath.Join("/tmp", name))
+	if err != nil {
+		return nil, err
+	}
+	// Both processes hold the directory open across the acknowledgement.
+	if state.fileID() != id {
+		state.root.Close()
+		return nil, errors.New("worker state identity changed before acknowledgement")
+	}
+	return state, nil
 }
 
-func runOwnedWorker(parent *os.File, announce func(context.Context, string) error, run func(context.Context, string) error) error {
+func runOwnedWorker(parent *os.File, announce func(context.Context, *workerState) error, run func(context.Context, string) error) error {
 	info, err := parent.Stat()
 	if err != nil || info.Mode()&os.ModeNamedPipe == 0 {
 		return errors.New("worker requires an inherited parent-lifetime pipe")
@@ -101,17 +135,13 @@ func runOwnedWorker(parent *os.File, announce func(context.Context, string) erro
 	if err != nil {
 		return err
 	}
-	state, err := os.OpenRoot(dir)
+	state, err := openWorkerState(dir)
 	if err != nil {
 		return errors.Join(err, os.Remove(dir))
 	}
-	defer state.Close()
-	identity, err := fs.Stat(state.FS(), ".")
-	if err != nil {
-		return errors.Join(err, os.Remove(dir))
-	}
+	defer state.root.Close()
 	cleanup := func() {
-		if err := removeWorkerState(dir, state, identity); err != nil {
+		if err := removeWorkerState(dir, state.root, state.identity); err != nil {
 			log.Printf("remove microVM state: %v", err)
 		}
 	}
@@ -127,14 +157,14 @@ func runOwnedWorker(parent *os.File, announce func(context.Context, string) erro
 		}
 	})
 	defer stop()
-	serial, err := state.OpenFile("serial.log", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	serial, err := state.root.OpenFile("serial.log", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
 	if err := serial.Close(); err != nil {
 		return err
 	}
-	if err := announce(ctx, dir); err != nil {
+	if err := announce(ctx, state); err != nil {
 		return err
 	}
 	select {
@@ -151,13 +181,20 @@ func runOwnedWorker(parent *os.File, announce func(context.Context, string) erro
 func removeWorkerState(dir string, state *os.Root, identity os.FileInfo) error {
 	// Remove contents through the held directory, even if its name was replaced.
 	entries, err := fs.ReadDir(state.FS(), ".")
-	if err == nil {
+	if errors.Is(err, os.ErrNotExist) {
+		err = nil // The worker may already have unlinked the directory.
+	} else if err == nil {
 		for _, entry := range entries {
 			err = errors.Join(err, state.RemoveAll(entry.Name()))
 		}
 	}
-	if current, e := os.Lstat(dir); e == nil && os.SameFile(identity, current) {
-		err = errors.Join(err, os.Remove(dir))
+	current, statErr := os.Lstat(dir)
+	switch {
+	case errors.Is(statErr, os.ErrNotExist):
+	case statErr != nil:
+		err = errors.Join(err, statErr)
+	case os.SameFile(identity, current):
+		err = errors.Join(err, syscall.Rmdir(dir))
 	}
 	return err
 }
