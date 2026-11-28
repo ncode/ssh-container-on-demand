@@ -157,7 +157,11 @@ func formatRootDisk(ctx context.Context, image *os.File, size int64, inodes uint
 	}
 	// Retain the normal inode density for images that need fewer inodes.
 	inodes = max(inodes, uint32(size/ext4.DefaultInodeRatio))
-	if _, err := ext4.Create(file.New(formatFile{image, ctx}, false), size, 0, 512, &ext4.Params{InodeCount: inodes}); err != nil {
+	params := &ext4.Params{
+		InodeCount: inodes,
+		Features:   []ext4.FeatureOpt{ext4.WithFeatureDirectoryIndices(true), ext4.WithFeatureLargeSubdirectoryCount(true)},
+	}
+	if _, err := ext4.Create(file.New(formatFile{image, ctx}, false), size, 0, 512, params); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

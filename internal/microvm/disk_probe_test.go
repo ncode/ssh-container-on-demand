@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -50,6 +51,17 @@ func TestExt4ProbeLifetime(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer disk.Close()
+			for _, formatted := range []*os.File{probe, disk} {
+				var flags [12]byte
+				if _, err := formatted.ReadAt(flags[:], 1024+0x5c); err != nil {
+					t.Fatal(err)
+				}
+				const dirIndex = 0x20
+				const dirNlink = 0x20
+				if binary.LittleEndian.Uint32(flags[:4])&dirIndex == 0 || binary.LittleEndian.Uint32(flags[8:])&dirNlink == 0 {
+					t.Fatal("formatted ext4 lacks directory indexing or large directory link counts")
+				}
+			}
 			blocks, inodes, err := rootDiskCapacity(disk)
 			if err != nil || blocks != b || inodes != i {
 				t.Fatalf("private disk capacity: %d blocks, %d inodes, %v", blocks, inodes, err)

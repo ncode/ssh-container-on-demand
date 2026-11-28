@@ -181,3 +181,31 @@ func testGuestExt4Links(t *testing.T, ctx context.Context, binary, kernel, image
 		t.Fatalf("guest inode identities and counts: %q, %v %v", out, err, scanErr)
 	}
 }
+
+func testDirectoryFanout(t *testing.T, ctx context.Context, binary, kernel, fixture string) {
+	ref, err := name.ParseReference(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := remote.Image(ref, remote.WithContext(ctx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const count = 64999
+	entries := make([]tar.Header, count)
+	for i := range entries {
+		entries[i] = tar.Header{Name: fmt.Sprintf("fanout/d%05d", i), Typeflag: tar.TypeDir, Mode: 0755}
+	}
+	img, err = mutate.AppendLayers(img, testLayer(t, entries...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := launchService(t, ctx, binary, kernel, publishGuestImage(t, ctx, img), t.TempDir(), 1024, 768, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := realGuestCommand(s.connect(t), "test -d /fanout/d00000 && test -d /fanout/d64998 && ls -1 /fanout | wc -l")
+	if err != nil || strings.TrimSpace(out) != "64999" {
+		t.Fatalf("extracted directories %q: %v", out, err)
+	}
+}

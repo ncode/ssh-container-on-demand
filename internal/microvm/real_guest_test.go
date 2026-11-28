@@ -197,6 +197,7 @@ func TestRealGuestSessions(t *testing.T) {
 	})
 
 	t.Run("final-paths", func(t *testing.T) { testGuestFinalPaths(t, ctx, binary, kernel, fixture) })
+	t.Run("directory-fanout", func(t *testing.T) { testDirectoryFanout(t, ctx, binary, kernel, fixture) })
 	t.Run("ext4-links", func(t *testing.T) { testGuestExt4Links(t, ctx, binary, kernel, fixture) })
 	t.Run("ram-capacity", func(t *testing.T) {
 		testRAMCapacity(t, ctx, binary, kernel, fixture)
