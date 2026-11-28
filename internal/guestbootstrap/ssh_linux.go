@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -168,13 +169,17 @@ func guestShell(ctx context.Context, account guestconfig.Account, args ...string
 }
 
 func serveSession(ctx context.Context, session ssh.Channel, account guestconfig.Account, args []string, term *guestTerminal) {
-	defer session.Close()
+	var inputRelay sync.WaitGroup
+	defer func() {
+		session.Close()
+		inputRelay.Wait()
+	}()
 	cmd := guestShell(context.Background(), account, args...)
 	var err error
 	if term != nil {
 		defer term.close()
 		cmd.Env = append(cmd.Env, "TERM="+term.name)
-		err = runTerminal(ctx, session, cmd, term)
+		err = runTerminal(ctx, session, cmd, term, &inputRelay)
 	} else {
 		cmd.Stdout, cmd.Stderr = session, session.Stderr()
 		var input io.WriteCloser
@@ -204,7 +209,7 @@ func serveSession(ctx context.Context, session ssh.Channel, account guestconfig.
 	session.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
 }
 
-func runTerminal(ctx context.Context, session ssh.Channel, cmd *exec.Cmd, term *guestTerminal) error {
+func runTerminal(ctx context.Context, session ssh.Channel, cmd *exec.Cmd, term *guestTerminal, inputRelay *sync.WaitGroup) error {
 	master, slave := term.master, term.slave
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
 	cmd.SysProcAttr.Setctty = true
@@ -212,22 +217,56 @@ func runTerminal(ctx context.Context, session ssh.Channel, cmd *exec.Cmd, term *
 		return err
 	}
 	slave.Close()
-	drained := make(chan struct{})
-	go func() {
-		defer close(drained)
-		_, _ = io.Copy(session, master)
-	}()
-	go io.Copy(master, session)
+	exited := make(chan struct{})
+	delivered := make(chan error, 1)
+	go func() { delivered <- relayTerminalOutput(master, session, exited, cmd.WaitDelay) }()
+	inputRelay.Go(func() { _, _ = io.Copy(master, session) })
 	err := waitSession(ctx, cmd, master)
-	// A descendant can retain the slave after the direct shell has exited.
-	timer := time.NewTimer(cmd.WaitDelay)
-	defer timer.Stop()
-	select {
-	case <-drained:
-	case <-ctx.Done():
-	case <-timer.C:
+	// Wake a read already waiting on a slave retained by a descendant.
+	if e := master.SetReadDeadline(time.Now().Add(cmd.WaitDelay)); e != nil {
+		master.Close()
+		err = errors.Join(err, e)
 	}
-	return err
+	close(exited)
+	stop := context.AfterFunc(ctx, func() { master.Close() })
+	defer stop()
+	return errors.Join(err, <-delivered)
+}
+
+func relayTerminalOutput(master *os.File, dst io.Writer, exited <-chan struct{}, readBudget time.Duration) error {
+	var buf [32 << 10]byte
+	// Linux PTYs have an 8 KiB flip-buffer limit plus the line-discipline queue.
+	// Allow the queued tail, and cap further output from a still-writing descendant.
+	remaining := 64 << 10
+	for remaining > 0 && readBudget > 0 {
+		var started time.Time
+		select {
+		case <-exited:
+			started = time.Now()
+			if err := master.SetReadDeadline(started.Add(readBudget)); err != nil {
+				return err
+			}
+		default:
+		}
+		n, readErr := master.Read(buf[:min(len(buf), remaining)])
+		if !started.IsZero() {
+			readBudget -= time.Since(started)
+			remaining -= n
+		}
+		if n > 0 {
+			// SSH flow control never spends the terminal-side drain budget.
+			if _, err := dst.Write(buf[:n]); err != nil {
+				return err
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, unix.EIO) || errors.Is(readErr, io.EOF) || errors.Is(readErr, os.ErrDeadlineExceeded) {
+				return nil
+			}
+			return readErr
+		}
+	}
+	return nil
 }
 
 func terminalControl(terminal *os.File, operation func(int) error) error {

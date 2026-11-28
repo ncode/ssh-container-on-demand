@@ -18,6 +18,7 @@ import (
 func checkTerminalDrain(t *testing.T, client *ssh.Client) {
 	t.Helper()
 	checkPTYRequests(t, client)
+	checkSlowTerminalReader(t, client)
 	for _, scenario := range []string{"0", "23", "close-after-exit", "close-running", "resize"} {
 		t.Run("pty-"+scenario, func(t *testing.T) {
 			s, err := client.NewSession()
@@ -229,4 +230,80 @@ func checkPTYRequests(t *testing.T, client *ssh.Client) {
 			}
 		})
 	}
+}
+
+func checkSlowTerminalReader(t *testing.T, client *ssh.Client) {
+	// Fill x/crypto/ssh's 2 MiB receive window without issuing window adjustments.
+	const window = 2 << 20
+	for _, tc := range []struct {
+		name, mode, suffix string
+		code               int
+	}{{"raw", "-opost", "end\n", 0}, {"cooked", "opost onlcr", "end\r\n", 23}, {"close", "-opost", "", 0}} {
+		t.Run("pty-slow-"+tc.name, func(t *testing.T) {
+			s, err := client.NewSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if err := s.RequestPty("xterm", 24, 80, nil); err != nil {
+				t.Fatal(err)
+			}
+			out, err := s.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pidFile := "slow-" + tc.name + ".pid"
+			command := fmt.Sprintf("stty %s && echo $$ > %s && head -c %d /dev/zero && printf 'end\\n'; exit %d", tc.mode, pidFile, window+512, tc.code)
+			if err := s.Start(command); err != nil {
+				t.Fatal(err)
+			}
+			check := fmt.Sprintf("for i in $(seq 1 150); do if test -s %s && ! kill -0 $(cat %s) 2>/dev/null; then exit 0; fi; sleep 0.02; done; exit 1", pidFile, pidFile)
+			if _, err := realGuestCommand(client, check); err != nil {
+				t.Fatal("direct shell failed to exit with credit withheld", err)
+			}
+			time.Sleep(1200 * time.Millisecond)
+			if tc.name == "close" {
+				s.Close()
+				if out, err := realGuestCommand(client, "echo alive"); err != nil || out != "alive" {
+					t.Fatal("sibling channel failed", err)
+				}
+				return
+			}
+			got, err := io.ReadAll(out)
+			want := append(make([]byte, window+512), tc.suffix...)
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("received %d bytes, expected %d exact terminal bytes: %v", len(got), len(want), err)
+			}
+			err = s.Wait()
+			if tc.code != 0 {
+				exit, ok := err.(*ssh.ExitError)
+				if !ok || exit.ExitStatus() != tc.code {
+					t.Fatalf("direct status %v, want %d", err, tc.code)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	t.Run("pty-writing-descendant", func(t *testing.T) {
+		s, err := client.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		if err := s.RequestPty("xterm", 24, 80, nil); err != nil {
+			t.Fatal(err)
+		}
+		s.Stdout = io.Discard
+		done := make(chan error, 1)
+		go func() { done <- s.Run("trap '' HUP; (exec yes x) & exit 0") }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("descendant extended direct command lifetime")
+		}
+	})
 }
