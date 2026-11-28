@@ -69,7 +69,22 @@ func generateHostKey(w io.Writer) error {
 	return pem.Encode(w, block)
 }
 
-func stableHostKey(cache string) ([]byte, error) { return publishHostKey(cache, generateHostKey) }
+func stableHostKey(cache string) ([]byte, error) {
+	key, err := readHostKey(filepath.Join(cache, canonicalKey), false)
+	if err == nil {
+		_, err = os.Lstat(filepath.Join(cache, pendingKey))
+		if os.IsNotExist(err) {
+			return key, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	// Creation and pending recovery must observe the winner under the lock.
+	return publishHostKey(cache, generateHostKey)
+}
 
 func publishHostKey(cache string, generate func(io.Writer) error) ([]byte, error) {
 	path, pending := filepath.Join(cache, canonicalKey), filepath.Join(cache, pendingKey)

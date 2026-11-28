@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http/httptest"
 	"os"
@@ -91,6 +92,7 @@ func TestRealGuestSessions(t *testing.T) {
 			}
 		})
 	}
+	t.Run("read-only-identity", func(t *testing.T) { testReadOnlyIdentity(t, ctx, binary, kernel, fixture) })
 	t.Run("archive-lifetime", func(t *testing.T) {
 		testArchiveLifetime(t, ctx, binary, kernel, fixture)
 	})
@@ -415,6 +417,72 @@ type packagedService struct {
 	killed    bool
 }
 
+func fixtureHostCache(home string) string {
+	cache := filepath.Join(home, ".cache")
+	if runtime.GOOS == "darwin" {
+		cache = filepath.Join(home, "Library", "Caches")
+	}
+	return filepath.Join(cache, "ssh-container-on-demand")
+}
+
+func testReadOnlyIdentity(t *testing.T, ctx context.Context, binary, kernel, image string) {
+	home := t.TempDir()
+	cache := fixtureHostCache(home)
+	if err := os.MkdirAll(cache, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var key bytes.Buffer
+	if err := generateHostKey(&key); err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.ParsePrivateKey(key.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := ssh.FixedHostKey(signer.PublicKey())
+	if err := os.WriteFile(filepath.Join(cache, canonicalKey), key.Bytes(), 0400); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("prewarm", func(t *testing.T) {
+		if _, err := launchService(t, ctx, binary, kernel, image, home, 0, 768, 1); err != nil {
+			t.Fatal(err)
+		}
+	})
+	lock := filepath.Join(cache, ".host-key.lock")
+	if err := os.Remove(lock); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	// An optional launcher can additionally mount this fixture cache read-only.
+	if wrapper := os.Getenv("SSHVM_TEST_READONLY_SERVICE"); wrapper != "" {
+		binary = wrapper
+	}
+	for _, tc := range []string{"no-lock", "read-only-lock"} {
+		t.Run(tc, func(t *testing.T) {
+			if tc == "read-only-lock" {
+				if err := os.WriteFile(lock, nil, 0400); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Chmod(cache, 0500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(cache, 0700) })
+			before := cacheSnapshot(t, cache)
+			t.Run("serve", func(t *testing.T) {
+				svc, err := launchService(t, ctx, binary, kernel, image, home, 0, 768, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				svc.sshConfig.HostKeyCallback = expected
+				svc.connect(t)
+			})
+			if !maps.Equal(before, cacheSnapshot(t, cache)) {
+				t.Fatal("starting with a warm cache changed its entries")
+			}
+		})
+	}
+}
+
 func startPackagedService(t *testing.T, ctx context.Context, binary, kernel, image string, disk uint64) (*packagedService, error) {
 	t.Helper()
 	return launchService(t, ctx, binary, kernel, image, t.TempDir(), disk, 0, 1)
@@ -424,11 +492,8 @@ func launchService(t *testing.T, ctx context.Context, binary, kernel, image, hom
 	t.Helper()
 	scratch := t.TempDir()
 	configDir := t.TempDir()
-	cache := filepath.Join(home, ".cache")
-	if runtime.GOOS == "darwin" {
-		cache = filepath.Join(home, "Library", "Caches")
-	}
-	hostDir := filepath.Join(cache, "ssh-container-on-demand")
+	hostDir := fixtureHostCache(home)
+	cache := filepath.Dir(hostDir)
 	if err := os.MkdirAll(hostDir, 0700); err != nil {
 		t.Fatal(err)
 	}

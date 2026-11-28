@@ -6,14 +6,17 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/unix"
 )
 
 func TestHostKeyPublisherProcess(t *testing.T) {
@@ -216,5 +219,124 @@ func TestHostKeyUnexpectedEntriesAndRotation(t *testing.T) {
 	})
 	if err != nil || !bytes.Equal(got, replacement.Bytes()) {
 		t.Fatal("concurrent winner replaced", err)
+	}
+}
+
+type cacheEntry struct {
+	inode    uint64
+	mode     os.FileMode
+	size     int64
+	modified time.Time
+}
+
+func cacheSnapshot(t *testing.T, dir string) map[string]cacheEntry {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := make(map[string]cacheEntry, len(entries))
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot[entry.Name()] = cacheEntry{uint64(info.Sys().(*syscall.Stat_t).Ino), info.Mode(), info.Size(), info.ModTime()}
+	}
+	return snapshot
+}
+
+func TestReadOnlyHostKey(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("mode-bit denial requires an unprivileged user")
+	}
+	var key bytes.Buffer
+	if err := generateHostKey(&key); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []string{"no-lock", "read-only-lock", "invalid", "insecure", "pending-symlink", "pending-hardlink", "pending-unreadable", "pending-valid", "pending-promotable", "missing-canonical"} {
+		t.Run(tc, func(t *testing.T) {
+			dir := t.TempDir()
+			canonical, pending := filepath.Join(dir, canonicalKey), filepath.Join(dir, pendingKey)
+			if err := os.WriteFile(canonical, key.Bytes(), 0400); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			switch tc {
+			case "read-only-lock":
+				err = os.WriteFile(filepath.Join(dir, ".host-key.lock"), nil, 0400)
+			case "invalid":
+				if err = os.Remove(canonical); err == nil {
+					err = os.WriteFile(canonical, []byte("invalid"), 0400)
+				}
+			case "insecure":
+				err = os.Chmod(canonical, 0644)
+			case "pending-symlink":
+				err = os.Symlink("missing", pending)
+			case "pending-hardlink":
+				err = os.Link(canonical, pending)
+			case "pending-unreadable":
+				err = os.WriteFile(pending, key.Bytes(), 0)
+			case "pending-valid":
+				err = os.WriteFile(pending, key.Bytes(), 0400)
+			case "pending-promotable":
+				err = os.Rename(canonical, pending)
+			case "missing-canonical":
+				err = os.Remove(canonical)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, 0500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(dir, 0700) })
+			before := cacheSnapshot(t, dir)
+			got, err := stableHostKey(dir)
+			if tc == "no-lock" || tc == "read-only-lock" {
+				if err != nil || !bytes.Equal(got, key.Bytes()) {
+					t.Fatalf("canonical key reuse: %v", err)
+				}
+			} else if err == nil {
+				t.Fatal("expected recovery failure")
+			}
+			if !maps.Equal(before, cacheSnapshot(t, dir)) {
+				t.Fatal("read-only cache entries changed")
+			}
+			if tc == "pending-promotable" {
+				if err := os.Chmod(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				recovered, err := stableHostKey(dir)
+				if err != nil || !bytes.Equal(recovered, key.Bytes()) {
+					t.Fatalf("recover after restoring write access: %v", err)
+				}
+			}
+		})
+	}
+}
+
+// Only the longer reserved pathname exceeds the kernel's path limit.
+func TestHostKeyPendingMetadataError(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	length := unix.PathMax - len(canonicalKey) - 3
+	for gap := length - len(dir); gap > 1; gap = length - len(dir) {
+		dir = filepath.Join(dir, strings.Repeat("x", min(180, gap-1)))
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var key bytes.Buffer
+	if err := generateHostKey(&key); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, canonicalKey), key.Bytes(), 0400); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stableHostKey(dir); !errors.Is(err, syscall.ENAMETOOLONG) {
+		t.Fatalf("pending metadata error: %v", err)
 	}
 }
