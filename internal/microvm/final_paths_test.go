@@ -28,6 +28,7 @@ func TestFinalRootPaths(t *testing.T) {
 		entries    []tar.Header
 		diagnostic []string
 	}{
+		{"empty-symlink", []tar.Header{{Name: "empty-target", Typeflag: tar.TypeSymlink}}, []string{"empty-target", "empty"}},
 		{"edge", []tar.Header{{Name: edge + "/" + edge}}, nil},
 		{"file", []tar.Header{{Name: over}}, []string{over, "256", "255"}},
 		{"parent", []tar.Header{{Name: over + "/child"}}, []string{over, "256", "255"}},

@@ -3,6 +3,7 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -135,5 +136,41 @@ func TestUnpackRejectsSymlinkEscape(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(outside, "escaped")); !os.IsNotExist(err) {
 		t.Fatalf("outside file exists or cannot be inspected: %v", err)
+	}
+}
+
+func TestHardLinkWork(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.WriteFile("base", []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	links := []hardLink{{"sibling", "0"}}
+	for i := range 128 {
+		links = append(links, hardLink{fmt.Sprint(i), fmt.Sprint(i + 1)})
+	}
+	links = append(links, hardLink{"128", "base"})
+	count := 0
+	err = materializeLinks(links, func(target, name string) error { count++; return root.Link(target, name) })
+	if err != nil || count > 2*len(links) {
+		t.Fatalf("%d attempts for %d links: %v", count, len(links), err)
+	}
+	base, err := root.Stat("base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range links {
+		info, err := root.Stat(l.name)
+		if err != nil || !os.SameFile(base, info) {
+			t.Fatalf("alias %s: %v", l.name, err)
+		}
+	}
+	for _, bad := range [][]hardLink{{{"x", "missing"}}, {{"x", "y"}, {"y", "x"}}} {
+		if err := materializeLinks(bad, root.Link); err == nil {
+			t.Fatal("accepted unresolved links")
+		}
 	}
 }

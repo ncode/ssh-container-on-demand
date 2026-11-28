@@ -189,7 +189,13 @@ func validateFinalNames(files map[string]*imageEntry) error {
 }
 
 func validateSymlink(name string, h *tar.Header) error {
-	if h.Typeflag == tar.TypeSymlink && !path.IsAbs(h.Linkname) && !fs.ValidPath(path.Join(path.Dir(name), h.Linkname)) {
+	if h.Typeflag != tar.TypeSymlink {
+		return nil
+	}
+	if h.Linkname == "" {
+		return fmt.Errorf("empty symlink target for %q", name)
+	}
+	if !path.IsAbs(h.Linkname) && !fs.ValidPath(path.Join(path.Dir(name), h.Linkname)) {
 		return fmt.Errorf("unsupported relative symlink target %q for %q", h.Linkname, name)
 	}
 	return nil

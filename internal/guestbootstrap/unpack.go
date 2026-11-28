@@ -163,21 +163,8 @@ func unpackRootFS(src io.Reader, dir string) error {
 			return fmt.Errorf("extract %s: %w", name, err)
 		}
 	}
-	for len(links) > 0 {
-		pending := links[:0]
-		for _, link := range links {
-			if err := root.Link(link.target, link.name); err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					pending = append(pending, link)
-					continue
-				}
-				return fmt.Errorf("link %s: %w", link.name, err)
-			}
-		}
-		if len(pending) == len(links) {
-			return fmt.Errorf("unresolved hard link %s to %s", pending[0].name, pending[0].target)
-		}
-		links = pending
+	if err := materializeLinks(links, root.Link); err != nil {
+		return err
 	}
 	names := make([]string, 0, len(dirs))
 	for name := range dirs {
@@ -205,4 +192,26 @@ func writeRegular(root *os.Root, name string, mode os.FileMode, reader io.Reader
 		return err
 	}
 	return out.Close()
+}
+
+func materializeLinks(links []hardLink, linkFile func(string, string) error) error {
+	// Retry a missing target only when another archive entry has created it.
+	waiting := make(map[string][]hardLink)
+	for len(links) > 0 {
+		link := links[0]
+		links = links[1:]
+		if err := linkFile(link.target, link.name); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				waiting[link.target] = append(waiting[link.target], link)
+				continue
+			}
+			return fmt.Errorf("link %s: %w", link.name, err)
+		}
+		links = append(links, waiting[link.name]...)
+		delete(waiting, link.name)
+	}
+	for target, pending := range waiting {
+		return fmt.Errorf("unresolved hard link %s to %s", pending[0].name, target)
+	}
+	return nil
 }
