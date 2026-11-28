@@ -4,6 +4,7 @@ package microvm
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 
 func checkTerminalDrain(t *testing.T, client *ssh.Client) {
 	t.Helper()
+	checkPTYRequests(t, client)
 	for _, scenario := range []string{"0", "23", "close-after-exit", "close-running", "resize"} {
 		t.Run("pty-"+scenario, func(t *testing.T) {
 			s, err := client.NewSession()
@@ -106,6 +108,124 @@ func checkTerminalDrain(t *testing.T, client *ssh.Client) {
 			}
 			if _, err := realGuestCommand(client, test); err != nil || time.Since(start) > 5*time.Second {
 				t.Fatalf("PTY cleanup or sibling check failed after %s: %v", time.Since(start), err)
+			}
+		})
+	}
+}
+
+func checkPTYRequests(t *testing.T, client *ssh.Client) {
+	t.Helper()
+	for _, test := range []string{"before-exec", "before-shell", "before-close", "during-start", "raw", "cooked", "foreground"} {
+		t.Run("pty-"+test, func(t *testing.T) {
+			s, err := client.NewSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			deadline := time.AfterFunc(5*time.Second, func() { s.Close() })
+			defer deadline.Stop()
+			var before string
+			if test == "before-close" {
+				before, err = realGuestCommand(client, "ls -1 /dev/pts")
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.RequestPty("xterm", 24, 80, nil); err != nil {
+				t.Fatal(err)
+			}
+			switch test {
+			case "raw", "cooked":
+				want := "A\nB\r\nC\r\nD"
+				if test == "cooked" {
+					want = "A\r\nB\r\r\nC\r\r\nD"
+				}
+				b, err := s.CombinedOutput("exec /bin/sshvm-pty-probe " + test)
+				exit, ok := err.(*ssh.ExitError)
+				if !ok || exit.ExitStatus() != 23 || string(b) != want {
+					t.Fatalf("%s bytes % x, want % x, exit %v", test, b, want, err)
+				}
+			case "foreground":
+				out, err := s.StdoutPipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Start("exec /bin/sshvm-pty-probe foreground"); err != nil {
+					t.Fatal(err)
+				}
+				line, err := bufio.NewReader(out).ReadString('\n')
+				var direct, leader, member, background int
+				if _, parseErr := fmt.Sscan(line, &direct, &leader, &member, &background); parseErr != nil || err != nil || direct < 2 || leader < 2 || member < 2 || background < 2 {
+					t.Fatalf("foreground fixture %q: %v %v", line, parseErr, err)
+				}
+				if _, err := realGuestCommand(client, fmt.Sprintf("test ! -e /proc/%d && test -e /proc/%d", leader, member)); err != nil {
+					t.Fatal(err)
+				}
+				start := time.Now()
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+				check := fmt.Sprintf("for i in $(seq 1 80); do if test ! -e /proc/%d && test ! -e /proc/%d; then exit 0; fi; sleep 0.025; done; exit 1", direct, member)
+				if _, err := realGuestCommand(client, check); err != nil {
+					t.Fatal("foreground member survived channel cleanup:", err)
+				}
+				if _, err := realGuestCommand(client, fmt.Sprintf("kill -0 %d", background)); err != nil {
+					t.Fatal("unrelated background job was lost:", err)
+				}
+				t.Logf("collected leaderless foreground job in %v", time.Since(start).Round(time.Millisecond))
+			default:
+				for _, size := range [][2]int{{30, 85}, {36, 90}} {
+					if err := s.WindowChange(size[0], size[1]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				switch test {
+				case "before-exec":
+					out, err := s.Output("stty size")
+					if err != nil || string(out) != "36 90\r\n" {
+						t.Fatalf("first exec size %q: %v", out, err)
+					}
+				case "before-close":
+					if err := s.Setenv("LANG", "C"); err != nil {
+						t.Fatal("resized channel blocked:", err)
+					}
+					if err := s.Close(); err != nil {
+						t.Fatal(err)
+					}
+					until := time.Now().Add(time.Second)
+					for {
+						nodes, err := realGuestCommand(client, "ls -1 /dev/pts")
+						if err != nil {
+							t.Fatal(err)
+						}
+						if nodes == before {
+							break
+						}
+						if time.Now().After(until) {
+							t.Fatalf("PTY remained after closing before shell: %q, previously %q", nodes, before)
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+				case "before-shell":
+					var out bytes.Buffer
+					s.Stdout = &out
+					s.Stdin = strings.NewReader("stty size; exit\n")
+					if err := s.Shell(); err != nil {
+						t.Fatal(err)
+					}
+					if err := s.Wait(); err != nil || !strings.Contains(out.String(), "36 90\r\n") {
+						t.Fatalf("first shell size %q: %v", out.String(), err)
+					}
+				case "during-start":
+					var out bytes.Buffer
+					s.Stdout = &out
+					resized := make(chan error, 1)
+					go func() { resized <- s.WindowChange(40, 100) }()
+					err := s.Run("for i in $(seq 1 80); do test \"$(stty size)\" = '40 100' && break; sleep 0.025; done; stty size")
+					if resizeErr := <-resized; resizeErr != nil || err != nil || out.String() != "40 100\r\n" {
+						t.Fatalf("startup resize %q: %v %v", out.String(), resizeErr, err)
+					}
+				}
 			}
 		})
 	}

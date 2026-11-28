@@ -15,7 +15,7 @@ cp config.example.yaml config.yaml
 
 - `microvm.image`: a Linux ARM64 OCI image with `/bin/sh`. The example uses Alpine. The image supplies the filesystem, not the Linux kernel; its entrypoint and command are not run.
 - `microvm.ssh_public_key`: the path to one OpenSSH public key file. If you need a key, run `ssh-keygen -t ed25519`.
-- `microvm.kernel.path`: the path to an uncompressed ARM64 Linux `Image`. The kernel needs built-in initramfs, virtio PCI, block, console and vsock, devtmpfs, tmpfs, procfs, sysfs and Unix PTY support. The unprivileged shell readiness check uses Linux PID namespaces. The default disk-backed root also needs built-in ext4.
+- `microvm.kernel.path`: the path to an uncompressed ARM64 Linux `Image`. The kernel needs built-in initramfs, virtio PCI, block, console and vsock, devtmpfs, tmpfs, procfs, sysfs and Unix PTY support. The unprivileged shell readiness check uses Linux PID namespaces. Foreground job cleanup uses guest kernel support for pidfds (Linux 5.3 or later). The default disk-backed root also needs built-in ext4.
 
 The [Firecracker CI kernel](https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261125-454a9e84e707-0/aarch64/vmlinux-6.18.62) was tested on Apple silicon. It's a demonstration artifact, not a production kernel or an automatic download.
 
