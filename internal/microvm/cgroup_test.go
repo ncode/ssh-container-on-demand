@@ -3,6 +3,10 @@ package microvm
 import (
 	"errors"
 	"io/fs"
+	"os"
+	"path"
+	"strconv"
+	"strings"
 	"testing"
 	"testing/fstest"
 )
@@ -36,13 +40,17 @@ func TestCgroupMemory(t *testing.T) {
 			for k, v := range tc.files {
 				f[k] = &fstest.MapFile{Data: []byte(v)}
 			}
+			if tc.mounts == v2 && !strings.HasPrefix(tc.membership, "0::/team") {
+				prefix := strings.TrimPrefix(tc.membership, "0::")
+				f[path.Join("mount path", prefix, "cgroup.procs")] = &fstest.MapFile{Data: []byte(strconv.Itoa(os.Getpid()))}
+			}
 			got, _, err := cgroupMemory(f, 8<<20)
 			if (err != nil) != tc.bad || err == nil && got != tc.want {
 				t.Fatalf("capacity %d, error %v", got, err)
 			}
 		})
 	}
-	f := fstest.MapFS{"proc/self/cgroup": {Data: []byte("0::/")}, "proc/self/mountinfo": {Data: []byte(v2)}, "mount path/memory.max": {}}
+	f := fstest.MapFS{"proc/self/cgroup": {Data: []byte("0::/")}, "proc/self/mountinfo": {Data: []byte(v2)}, "mount path/memory.max": {}, "mount path/cgroup.procs": {Data: []byte(strconv.Itoa(os.Getpid()))}}
 	if _, _, err := cgroupMemory(denyLimit{f}, 8<<20); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("active limit: %v", err)
 	}
@@ -51,7 +59,7 @@ func TestCgroupMemory(t *testing.T) {
 type denyLimit struct{ fs.FS }
 
 func (f denyLimit) Open(name string) (fs.File, error) {
-	if name == "mount path/memory.max" {
+	if name == "mount path/memory.max" || name == "denied/member/cgroup.procs" {
 		return nil, fs.ErrPermission
 	}
 	return f.FS.Open(name)
@@ -66,5 +74,49 @@ func TestKernelWithoutCgroupSupport(t *testing.T) {
 	f["proc/filesystems"] = &fstest.MapFile{Data: []byte("nodev\tproc\nnodev\tcgroup2\n")}
 	if _, _, err := cgroupMemory(f, 8<<20); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("missing membership on cgroup kernel: %v", err)
+	}
+}
+
+func TestExactCgroupMembership(t *testing.T) {
+	const full = "3 2 0:4 / /full rw - cgroup2 cgroup rw\n"
+	const bind = "4 2 0:4 /other /other\\040view rw - cgroup2 cgroup rw\n"
+	const alias = "5 2 0:4 /team /alias rw - cgroup2 cgroup rw\n"
+	pid := strconv.Itoa(os.Getpid())
+	for _, tc := range []struct {
+		name, member, mounts string
+		files                map[string]string
+		want                 uint64
+	}{
+		{"trailing-v2", "0::/app:1 \n", full, map[string]string{"full/app:1 /memory.max": "536870912", "full/app:1/memory.max": "max"}, 512 << 20},
+		{"trailing-v1", "4:memory:/app:1 \n", "3 2 0:4 / /full rw - cgroup cgroup rw,memory\n", map[string]string{"full/app:1 /memory.limit_in_bytes": "536870912", "full/app:1 /memory.stat": "hierarchical_memory_limit 536870912", "full/app:1/memory.limit_in_bytes": "8589934592", "full/app:1/memory.stat": "hierarchical_memory_limit 8589934592"}, 512 << 20},
+		{"full first", "0::/app", full + bind, map[string]string{"full/app/memory.max": "4294967296", "other view/app/memory.max": "33554432"}, 4 << 30},
+		{"bind first", "0::/app", bind + full, map[string]string{"full/app/memory.max": "4294967296", "other view/app/memory.max": "33554432"}, 4 << 30},
+		{"positive evidence", "0::/app", bind + alias, map[string]string{"other view/app/cgroup.procs": "0", "other view/app/memory.max": "1", "alias/app/cgroup.threads": pid, "alias/app/memory.max": "max", "alias/memory.max": "4294967296"}, 4 << 30},
+		{"ambiguous", "0::/app", bind + alias, map[string]string{"other view/app/memory.max": "1", "alias/app/memory.max": "2"}, 0},
+		{"aliases", "0::/team/app", full + alias, map[string]string{"full/team/app/memory.max": "max", "full/team/memory.max": "4294967296", "alias/app/memory.max": "max", "alias/memory.max": "4294967296"}, 4 << 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fstest.MapFS{"proc/self/cgroup": {Data: []byte(tc.member)}, "proc/self/mountinfo": {Data: []byte(tc.mounts)}}
+			for k, v := range tc.files {
+				f[k] = &fstest.MapFile{Data: []byte(v)}
+			}
+			got, _, err := cgroupMemory(f, 8<<30)
+			if tc.want == 0 {
+				if err == nil {
+					t.Fatal("accepted ambiguous view")
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("ceiling %d want %d: %v", got, tc.want, err)
+			}
+		})
+	}
+}
+
+func TestDeniedMembershipEvidence(t *testing.T) {
+	f := fstest.MapFS{"proc/self/cgroup": {Data: []byte("0::/member")}, "proc/self/mountinfo": {Data: []byte("4 2 0:4 /partial /denied rw - cgroup2 cgroup rw")}, "denied/member/memory.max": {Data: []byte("1")}}
+	if _, _, err := cgroupMemory(denyLimit{f}, 8<<20); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("expected membership permission cause, got %v", err)
 	}
 }

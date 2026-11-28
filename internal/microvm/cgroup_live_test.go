@@ -40,7 +40,7 @@ func TestDelegatedMemoryAdmission(t *testing.T) {
 		}
 	}
 	write(filepath.Join(group, "cgroup.subtree_control"), "+memory")
-	leaf := filepath.Join(group, "leaf")
+	leaf := filepath.Join(group, "leaf ")
 	if err := os.Mkdir(leaf, 0700); err != nil {
 		t.Fatal(err)
 	}
