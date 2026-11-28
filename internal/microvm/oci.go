@@ -19,7 +19,6 @@ package microvm
 
 import (
 	"context"
-	"debug/elf"
 	"errors"
 	"fmt"
 	"io"
@@ -28,6 +27,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -144,22 +145,21 @@ func KernelPath(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	info, err := os.Stat(path)
+	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return "", fmt.Errorf("microvm.kernel.path: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
 	if err != nil {
 		return "", fmt.Errorf("microvm.kernel.path: %w", err)
 	}
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("microvm.kernel.path must be %s", format)
 	}
-	file, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
 	if x86 {
-		binary, err := elf.NewFile(file)
-		if err != nil || !hasPVHEntry(binary) {
-			return "", fmt.Errorf("microvm.kernel.path must be %s", format)
+		if err := validatePVH(file, info.Size()); err != nil {
+			return "", fmt.Errorf("microvm.kernel.path must be %s: %w", format, err)
 		}
 		return path, nil
 	}

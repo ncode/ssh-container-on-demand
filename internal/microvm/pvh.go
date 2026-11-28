@@ -5,8 +5,31 @@ package microvm
 import (
 	"debug/elf"
 	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
 	"math"
 )
+
+func validatePVH(r io.ReaderAt, size int64) error {
+	f, err := elf.NewFile(r)
+	if err != nil {
+		return fmt.Errorf("read PVH ELF headers: %w", err)
+	}
+	for i, p := range f.Progs {
+		if p.Type != elf.PT_LOAD || p.Filesz == 0 {
+			continue
+		}
+		// Subtract only after proving the offset fits the opened file.
+		if p.Filesz > p.Memsz || p.Off > uint64(size) || p.Filesz > uint64(size)-p.Off {
+			return fmt.Errorf("invalid PVH load extent in segment %d (offset %d, file bytes %d, memory bytes %d, kernel bytes %d)", i, p.Off, p.Filesz, p.Memsz, size)
+		}
+	}
+	if !hasPVHEntry(f) {
+		return errors.New("missing or invalid PVH physical entry")
+	}
+	return nil
+}
 
 // Cloud Hypervisor boots an x86 ELF at the physical address in its Xen PVH note.
 func hasPVHEntry(f *elf.File) bool {
