@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const handoffLimit = 512
@@ -201,7 +203,35 @@ func removeWorkerState(dir string, state *os.Root, identity os.FileInfo) error {
 	case statErr != nil:
 		err = errors.Join(err, statErr)
 	case os.SameFile(identity, current):
-		err = errors.Join(err, syscall.Rmdir(dir))
+		err = errors.Join(err, captureAndRemoveState(dir, identity))
 	}
 	return err
+}
+
+// Capture the name before checking its identity. A replacement can arrive after the caller's Lstat.
+func captureAndRemoveState(dir string, identity os.FileInfo) (result error) {
+	private, err := os.MkdirTemp(filepath.Dir(dir), ".sshvm-clean-")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := syscall.Rmdir(private); err != nil {
+			result = errors.Join(result, fmt.Errorf("retained cleanup directory %s: %w", private, err))
+		}
+	}()
+	captured := filepath.Join(private, "state")
+	if err := os.Rename(dir, captured); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	current, err := os.Lstat(captured)
+	if err == nil && os.SameFile(identity, current) {
+		if err = syscall.Rmdir(captured); err == nil {
+			return nil
+		}
+	}
+	// Restore a displaced entry without overwriting a newer occupant of the original name.
+	return errors.Join(err, renameNoReplace(unix.AT_FDCWD, captured, dir))
 }

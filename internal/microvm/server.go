@@ -188,7 +188,6 @@ func (s *Server) handle(parent context.Context, client net.Conn, start func(*exe
 		close(exited)
 	}()
 	var state *workerState
-	var acknowledged bool
 	defer func() {
 		cancel()
 		<-exited
@@ -196,13 +195,11 @@ func (s *Server) handle(parent context.Context, client net.Conn, start func(*exe
 			return
 		}
 		defer state.root.Close()
-		if acknowledged {
-			if exitErr != nil && !errors.Is(exitErr, context.Canceled) && !errors.Is(result, exitErr) {
-				result = errors.Join(result, fmt.Errorf("microVM worker: %w", exitErr))
-			}
-			if err := removeWorkerState(state.dir, state.root, state.identity); err != nil {
-				result = errors.Join(result, fmt.Errorf("remove reaped worker state: %w", err))
-			}
+		if exitErr != nil && !errors.Is(exitErr, context.Canceled) && !errors.Is(result, exitErr) {
+			result = errors.Join(result, fmt.Errorf("microVM worker: %w", exitErr))
+		}
+		if err := removeWorkerState(state.dir, state.root, state.identity); err != nil {
+			result = errors.Join(result, fmt.Errorf("remove reaped worker state: %w", err))
 		}
 	}()
 
@@ -221,7 +218,6 @@ func (s *Server) handle(parent context.Context, client net.Conn, start func(*exe
 	if _, err := parentWriter.Write([]byte{1}); err != nil {
 		return fmt.Errorf("acknowledge worker startup: %w", err)
 	}
-	acknowledged = true
 	guest, err := waitForSSH(boot, filepath.Join(state.dir, "ssh.sock"), exited)
 	if err != nil {
 		if errors.Is(err, errVMExited) && exitErr != nil {
@@ -238,6 +234,13 @@ func (s *Server) handle(parent context.Context, client net.Conn, start func(*exe
 		return err
 	}
 	stopBoot()
+	go func() {
+		select {
+		case <-exited:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	return relayClient(client, finishBuffering(), guest)
 }
 

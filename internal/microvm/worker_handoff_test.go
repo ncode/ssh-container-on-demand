@@ -169,9 +169,37 @@ func TestHandoffProcess(t *testing.T) {
 	parent, report := os.NewFile(3, "lifetime"), os.NewFile(4, "startup")
 	defer parent.Close()
 	defer report.Close()
+	markWorker := func(dir string) {
+		id, err := observePID(os.Getpid())
+		if err != nil || id.start == 0 {
+			t.Fatal("worker identity", err)
+		}
+		handoffMarker(t, scratch, "boundary", fmt.Sprintf("%d %d %s", id.pid, id.start, dir))
+	}
+	if phase == "before-ack-exit" {
+		parent.Close()
+		dir, err := os.MkdirTemp("/tmp", stateDirPrefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, err := openWorkerState(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer state.root.Close()
+		if err := state.root.WriteFile("serial.log", []byte("ready"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		markWorker(dir)
+		awaitMarker(t, scratch, "captured")
+		if err := sendWorkerState(report, state); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 	err := runOwnedWorker(parent, func(ctx context.Context, state *workerState) error {
 		dir := state.dir
-		if phase == "ready" || strings.HasPrefix(phase, "ack-") {
+		if phase == "ready" || phase == "blocked-output" || strings.HasPrefix(phase, "ack-") {
 			return sendWorkerState(report, state)
 		}
 		if phase == "partial" || phase == "cancel" || phase == "truncated" {
@@ -199,7 +227,7 @@ func TestHandoffProcess(t *testing.T) {
 			<-ctx.Done()
 			return ctx.Err()
 		}
-		if phase != "ready" {
+		if phase != "ready" && phase != "blocked-output" {
 			return errors.New("backend started before handoff")
 		}
 		ln, err := net.Listen("unix", filepath.Join(dir, "ssh.sock"))
@@ -226,6 +254,19 @@ func TestHandoffProcess(t *testing.T) {
 		if _, err = io.WriteString(c, "SSH-handoff-ready\n"); err != nil {
 			return err
 		}
+		if phase == "blocked-output" {
+			c.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
+			var data [32 << 10]byte
+			for {
+				if _, err := c.Write(data[:]); err != nil {
+					if !errors.Is(err, os.ErrDeadlineExceeded) {
+						return err
+					}
+					break
+				}
+			}
+			markWorker(dir)
+		}
 		<-ctx.Done()
 		return ctx.Err()
 	})
@@ -238,7 +279,7 @@ func TestWorkerHandoffLifecycle(t *testing.T) { checkWorkerHandoff(t, "", nil) }
 
 func checkWorkerHandoff(t *testing.T, image string, independent func(*testing.T)) {
 	t.Helper()
-	for _, phase := range []string{"before-spawn", "after-create", "partial", "exec-failure", "truncated", "cancel", "replacement", "ack-normal", "ack-kill", "ack-replacement"} {
+	for _, phase := range []string{"before-spawn", "after-create", "partial", "exec-failure", "truncated", "cancel", "replacement", "ack-normal", "ack-kill", "ack-replacement", "blocked-output", "before-ack-exit"} {
 		t.Run(phase, func(t *testing.T) {
 			scratch := t.TempDir()
 			p := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestHandoffProcess$")
@@ -263,19 +304,16 @@ func checkWorkerHandoff(t *testing.T, image string, independent func(*testing.T)
 				c.SetDeadline(time.Now().Add(5 * time.Second))
 				return c
 			}
-			var before map[string]bool
-			if phase == "before-spawn" {
-				before = stateNames(t)
-			}
 			conn := dial()
 			event := awaitMarker(t, scratch, "boundary")
 			if phase == "before-spawn" {
-				after := stateNames(t)
-				for name := range before {
-					delete(after, name)
+				other, err := os.MkdirTemp("/tmp", stateDirPrefix)
+				if err != nil {
+					t.Fatal(err)
 				}
-				if len(after) > 0 {
-					t.Fatalf("%d new VM directories before worker spawn", len(after))
+				defer os.Remove(other)
+				if state, err := workerStatePath(t.Context(), p.Process.Pid); err != nil || state != "" {
+					t.Fatal("server holds worker state before spawn", state, err)
 				}
 				pid, _, err := findChild(t.Context(), p.Process.Pid, func([]string) string { return "child" })
 				if err != nil || pid != 0 {
@@ -289,7 +327,7 @@ func checkWorkerHandoff(t *testing.T, image string, independent func(*testing.T)
 				}
 			}
 			original := g.state
-			if strings.HasPrefix(phase, "ack-") {
+			if strings.HasPrefix(phase, "ack-") || phase == "blocked-output" || phase == "before-ack-exit" {
 				owned, err := openWorkerState(original)
 				if err != nil {
 					t.Fatal(err)
@@ -302,6 +340,9 @@ func checkWorkerHandoff(t *testing.T, image string, independent func(*testing.T)
 						}
 					}
 				})
+			}
+			if phase == "before-ack-exit" {
+				handoffMarker(t, scratch, "captured", "ready")
 			}
 			if phase == "replacement" || phase == "ack-replacement" {
 				dir := g.state
@@ -330,11 +371,11 @@ func checkWorkerHandoff(t *testing.T, image string, independent func(*testing.T)
 					t.Fatal(err)
 				}
 				p.Wait()
-			case "ack-kill", "ack-replacement":
+			case "ack-kill", "ack-replacement", "blocked-output":
 				if err := terminateOwner(g.worker); err != nil {
 					t.Fatal(err)
 				}
-			case "truncated", "exec-failure":
+			case "truncated", "exec-failure", "before-ack-exit":
 				var b [1]byte
 				if _, err := conn.Read(b[:]); !errors.Is(err, io.EOF) {
 					t.Fatalf("first client still open: %v", err)
@@ -347,9 +388,10 @@ func checkWorkerHandoff(t *testing.T, image string, independent func(*testing.T)
 			}
 			elapsed := time.Since(start)
 			if p.ProcessState == nil {
-				deadline := time.Now().Add(5 * time.Second)
+				deadline := start.Add(5 * time.Second)
 				for {
 					next := dial()
+					next.SetReadDeadline(deadline)
 					line, _ := bufio.NewReader(next).ReadString('\n')
 					next.Close()
 					if line == "SSH-handoff-ready\n" {
@@ -374,17 +416,42 @@ func checkWorkerHandoff(t *testing.T, image string, independent func(*testing.T)
 	}
 }
 
-func stateNames(t *testing.T) map[string]bool {
-	t.Helper()
-	entries, err := os.ReadDir("/tmp")
-	if err != nil {
-		t.Fatal(err)
-	}
-	names := make(map[string]bool)
-	for _, e := range entries {
-		if e.IsDir() && observedStatePath(filepath.Join("/tmp", e.Name())) != "" {
-			names[e.Name()] = true
+func TestCapturedStatePreservesReplacement(t *testing.T) {
+	for _, nonempty := range []bool{false, true} {
+		dir := filepath.Join(t.TempDir(), "state")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		old, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(dir, dir+".old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		replacement, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if nonempty {
+			if err := os.WriteFile(filepath.Join(dir, "keep"), []byte("keep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := captureAndRemoveState(dir, old); err != nil {
+			t.Fatal(err)
+		}
+		current, err := os.Stat(dir)
+		if err != nil || !os.SameFile(replacement, current) {
+			t.Fatal("lost replacement", err)
+		}
+		if nonempty {
+			if data, err := os.ReadFile(filepath.Join(dir, "keep")); err != nil || string(data) != "keep" {
+				t.Fatal("lost marker", err)
+			}
 		}
 	}
-	return names
 }

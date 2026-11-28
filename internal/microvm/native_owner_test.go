@@ -109,11 +109,18 @@ func (g observedGuest) waitUntil(deadline time.Time) error {
 		if err != nil {
 			return err
 		}
-		_, err = os.Lstat(g.state)
+		current, err := os.Lstat(g.state)
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
 		state := err == nil
+		if g.state != "" && g.root != nil && !os.SameFile(current, g.identity) {
+			entries, err := fs.ReadDir(g.root.FS(), ".")
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			state = len(entries) != 0
+		}
 		if !worker && !backend && !state {
 			return nil
 		}
@@ -162,16 +169,20 @@ func (g observedGuest) recover(deadline time.Time) error {
 		return result
 	}
 	current, err := os.Lstat(g.state)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if g.root == nil || g.identity == nil || !os.SameFile(current, g.identity) {
-		return errors.New("preserved unverified or replaced worker state")
+	if g.root == nil || g.identity == nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return errors.New("preserved unverified worker state")
 	}
-	return removeWorkerState(g.state, g.root, g.identity)
+	var replaced error
+	if current != nil && !os.SameFile(current, g.identity) {
+		replaced = errors.New("preserved replaced worker state")
+	}
+	return errors.Join(replaced, removeWorkerState(g.state, g.root, g.identity))
 }
 
 func (s *packagedService) stopObservedService() error {
@@ -319,8 +330,14 @@ func TestRecoveryPreservesReplacedState(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := observedGuest{state: path, root: root, identity: info}
+	if err := root.WriteFile("rootfs.ext4", []byte("owned"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Rename(path, path+".old"); err != nil {
 		t.Fatal(err)
+	}
+	if err := g.waitUntil(time.Now()); err == nil {
+		t.Error("relocated resources passed teardown")
 	}
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
@@ -331,6 +348,9 @@ func TestRecoveryPreservesReplacedState(t *testing.T) {
 	}
 	if err := g.recover(time.Now().Add(time.Second)); err == nil {
 		t.Fatal("accepted replaced directory")
+	}
+	if entries, err := fs.ReadDir(root.FS(), "."); err != nil || len(entries) != 0 {
+		t.Error("original resources survived recovery", entries, err)
 	}
 	if b, err := os.ReadFile(marker); err != nil || string(b) != "keep" {
 		t.Fatal("removed replacement", err)
