@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"syscall"
 
 	"github.com/ncode/ssh-container-on-demand/internal/guestconfig"
 	"golang.org/x/crypto/ssh"
@@ -24,7 +25,10 @@ func PrepareInitramfs(ctx context.Context, keyPath string, account guestconfig.A
 	if keyPath == "" {
 		return nil, errors.New("set microvm.ssh_public_key to an OpenSSH public key file")
 	}
-	contents, err := os.ReadFile(keyPath)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	contents, err := readPublicKeyFile(keyPath)
 	if err != nil {
 		return nil, fmt.Errorf("microvm.ssh_public_key: %w", err)
 	}
@@ -59,6 +63,30 @@ func PrepareInitramfs(ctx context.Context, keyPath string, account guestconfig.A
 	appendCPIO(&archive, "guest_account", 0100400, accountData)
 	appendCPIO(&archive, "TRAILER!!!", 0, nil)
 	return anonymousArchive(&archive)
+}
+
+func readPublicKeyFile(path string) ([]byte, error) {
+	const limit = 64 << 10
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("expected a regular public-key file")
+	}
+	if info.Size() > limit {
+		return nil, errors.New("public key exceeds 64 KiB")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if len(b) > limit {
+		return nil, errors.New("public key exceeds 64 KiB")
+	}
+	return b, err
 }
 
 // Open the read-only handle and unlink the empty file before writing private bytes.

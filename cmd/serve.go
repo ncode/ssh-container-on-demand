@@ -102,16 +102,11 @@ func init() {
 				return err
 			}
 			defer initrd.Close()
-			server, err := microvm.NewServer(archive, kernel, initrd, resources, maxConnections, bootTimeout)
+			server, err := microvm.NewServer(ctx, archive, kernel, initrd, resources, maxConnections, bootTimeout)
 			if err != nil {
 				return err
 			}
-			listener, err := net.Listen("tcp", listen)
-			if err != nil {
-				return err
-			}
-			log.Printf("listening for SSH connections on %s", listener.Addr())
-			return server.Serve(ctx, listener)
+			return listenAndServe(ctx, listen, server)
 		},
 	}
 	serve.Flags().StringVar(&listen, "listen", "127.0.0.1:2222", "TCP address to listen on")
@@ -144,6 +139,23 @@ func init() {
 		},
 	}
 	rootCmd.AddCommand(worker)
+}
+
+func listenAndServe(ctx context.Context, address string, server *microvm.Server) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var config net.ListenConfig
+	listener, err := config.Listen(ctx, "tcp", address)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		listener.Close()
+		return err
+	}
+	log.Printf("listening for SSH connections on %s", listener.Addr())
+	return server.Serve(ctx, listener)
 }
 
 func resourceValue(key string, fallback uint64) (uint64, error) {

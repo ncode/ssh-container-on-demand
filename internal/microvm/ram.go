@@ -4,6 +4,7 @@ package microvm
 
 import (
 	"archive/tar"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -32,18 +33,21 @@ func guestPageSize(kernel *os.File) (uint64, error) {
 	return [4]uint64{65536, 4096, 16384, 65536}[(binary.LittleEndian.Uint64(hdr[24:])>>1)&3], nil
 }
 
-func planRAMRoot(archive *os.File, page uint64) (ramRootPlan, error) {
+func planRAMRoot(ctx context.Context, archive *os.File, page uint64) (ramRootPlan, error) {
 	var plan ramRootPlan
 	if page != 4096 && page != 16384 && page != 65536 {
 		return plan, errors.New("unsupported guest page size")
 	}
-	files, err := readFinalArchive(archive)
+	files, err := readFinalArchive(ctx, archive)
 	if err != nil {
 		return plan, err
 	}
 	// Include the mount root. tmpfs also charges hard-link directory entries.
 	plan.names = 1
 	for name, entry := range files {
+		if err := ctx.Err(); err != nil {
+			return plan, err
+		}
 		if name == "." {
 			continue
 		}

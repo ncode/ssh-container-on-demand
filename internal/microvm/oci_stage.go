@@ -206,14 +206,14 @@ func (s *exportStage) release(ctx context.Context) error {
 	return s.unlink()
 }
 
-func (s *exportStage) write(img v1.Image) error {
+func (s *exportStage) write(ctx context.Context, img v1.Image) error {
 	// Close the writer and check its result before exposing the archive.
 	fd, err := unix.FcntlInt(s.file.Fd(), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
 	out := os.NewFile(uintptr(fd), s.name)
-	if err := errors.Join(exportRootFS(img, out), out.Close()); err != nil {
+	if err := errors.Join(exportRootFS(ctx, img, out), out.Close()); err != nil {
 		return err
 	}
 	return s.file.Chmod(0400)

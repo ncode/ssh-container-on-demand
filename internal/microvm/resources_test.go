@@ -36,7 +36,7 @@ func TestPlanExt4WithManyFiles(t *testing.T) {
 	if err := out.Close(); err != nil {
 		t.Fatal(err)
 	}
-	plan, err := planRootDisk(openTestArchive(t, filename), 160)
+	plan, err := planRootDisk(t.Context(), openTestArchive(t, filename), 160)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ func TestPlanExt4WithManyFiles(t *testing.T) {
 	if err != nil || inodes <= files || blocks < plan.blocks {
 		t.Fatalf("formatted disk has %d free blocks and %d free inodes: %v", blocks, inodes, err)
 	}
-	if err := (rootDiskPlan{inodes: plan.inodes, blocks: math.MaxUint32}).validate(160); err == nil ||
+	if err := (rootDiskPlan{inodes: plan.inodes, blocks: math.MaxUint32}).validate(t.Context(), 160); err == nil ||
 		!strings.Contains(err.Error(), "microvm.disk_size_mib") {
 		t.Fatalf("expected capacity error for insufficient disk, got %v", err)
 	}
@@ -118,7 +118,7 @@ func TestRAMPlanAccountsForPagesAndAliases(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, page := range []uint64{4096, 16384, 65536} {
-		plan, err := planRAMRoot(openTestArchive(t, file), page)
+		plan, err := planRAMRoot(t.Context(), openTestArchive(t, file), page)
 		if err != nil {
 			t.Fatal(err)
 		}

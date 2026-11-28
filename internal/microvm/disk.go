@@ -4,6 +4,7 @@ package microvm
 
 import (
 	"archive/tar"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -22,8 +23,8 @@ type rootDiskPlan struct {
 	blocks uint64
 }
 
-func planRootDisk(archive *os.File, sizeMiB uint64) (rootDiskPlan, error) {
-	files, err := readFinalArchive(archive)
+func planRootDisk(ctx context.Context, archive *os.File, sizeMiB uint64) (rootDiskPlan, error) {
+	files, err := readFinalArchive(ctx, archive)
 	if err != nil {
 		return rootDiskPlan{}, err
 	}
@@ -40,6 +41,9 @@ func planRootDisk(archive *os.File, sizeMiB uint64) (rootDiskPlan, error) {
 		directories[path.Dir(name)] += uint64(8 + alignedNameBytes)
 	}
 	for name, entry := range files {
+		if err := ctx.Err(); err != nil {
+			return rootDiskPlan{}, err
+		}
 		if name == "." {
 			continue
 		}
@@ -84,13 +88,16 @@ func planRootDisk(archive *os.File, sizeMiB uint64) (rootDiskPlan, error) {
 	return plan, nil
 }
 
-func (p rootDiskPlan) validate(sizeMiB uint64) (err error) {
+func (p rootDiskPlan) validate(ctx context.Context, sizeMiB uint64) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	disk, err := openDiskProbe()
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, disk.Close()) }()
-	if err := formatRootDisk(disk, int64(sizeMiB)*mib, p.inodes); err != nil {
+	if err := formatRootDisk(ctx, disk, int64(sizeMiB)*mib, p.inodes); err != nil {
 		return fmt.Errorf("microvm.disk_size_mib %d cannot format ext4 for %d inodes: %w", sizeMiB, p.inodes, err)
 	}
 	blocks, inodes, err := rootDiskCapacity(disk)
@@ -135,20 +142,46 @@ func createRootDisk(path string, size int64, inodes uint32) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, image.Close()) }()
-	return formatRootDisk(image, size, inodes)
+	return formatRootDisk(context.Background(), image, size, inodes)
 }
 
-func formatRootDisk(image *os.File, size int64, inodes uint32) error {
+func formatRootDisk(ctx context.Context, image *os.File, size int64, inodes uint32) error {
 	if size <= 0 {
 		return errors.New("ext4 disk size must be positive")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := image.Truncate(size); err != nil {
 		return err
 	}
 	// Retain the normal inode density for images that need fewer inodes.
 	inodes = max(inodes, uint32(size/ext4.DefaultInodeRatio))
-	if _, err := ext4.Create(file.New(image, false), size, 0, 512, &ext4.Params{InodeCount: inodes}); err != nil {
+	if _, err := ext4.Create(file.New(formatFile{image, ctx}, false), size, 0, 512, &ext4.Params{InodeCount: inodes}); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("format private ext4 disk: %w", err)
 	}
-	return nil
+	return ctx.Err()
+}
+
+// The ext4 formatter uses positional I/O and can issue many writes for a large inode table.
+type formatFile struct {
+	*os.File
+	ctx context.Context
+}
+
+func (f formatFile) WriteAt(p []byte, off int64) (int, error) {
+	if err := f.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return f.File.WriteAt(p, off)
+}
+
+func (f formatFile) ReadAt(p []byte, off int64) (int, error) {
+	if err := f.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return f.File.ReadAt(p, off)
 }

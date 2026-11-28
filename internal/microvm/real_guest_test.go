@@ -4,6 +4,7 @@ package microvm
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -134,6 +135,7 @@ func TestRealGuestSessions(t *testing.T) {
 		}
 	})
 	t.Run("kernel-generation", func(t *testing.T) { testKernelGeneration(t, ctx, binary, kernel, fixture) })
+	t.Run("cancel-storage", func(t *testing.T) { testCancelStorage(t, ctx, binary, kernel, fixture) })
 	t.Run("cancel-identity-lock", func(t *testing.T) { testCancelIdentityLock(t, ctx, binary, kernel, fixture) })
 	t.Run("read-only-identity", func(t *testing.T) { testReadOnlyIdentity(t, ctx, binary, kernel, fixture) })
 	for _, interruption := range []string{"disconnect-capacity", "worker-loss"} {
@@ -1014,5 +1016,69 @@ func testKernelGeneration(t *testing.T, ctx context.Context, exe, kernel, image 
 				t.Fatalf("restarted with missing kernel: %v", err)
 			}
 		})
+	}
+}
+
+func testCancelStorage(t *testing.T, ctx context.Context, binary, kernel, image string) {
+	home := t.TempDir()
+	first, err := launchService(t, ctx, binary, kernel, image, home, 512, 768, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archives, err := filepath.Glob(filepath.Join(fixtureHostCache(home), "rootfs-v3-*.tar"))
+	if err != nil || len(archives) != 1 {
+		t.Fatal("cache prewarm", err)
+	}
+	f, err := os.CreateTemp(home, "archive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := tar.NewWriter(f)
+	for i := range 40000 {
+		if err := w.WriteHeader(&tar.Header{Name: fmt.Sprintf("d/%d", i), Typeflag: tar.TypeDir, Mode: 0755}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(w.Close(), f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(f.Name(), archives[0]); err != nil {
+		t.Fatal(err)
+	}
+	childCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	worker := exec.CommandContext(childCtx, binary, first.cmd.Args[1:]...)
+	worker.Env = first.cmd.Env
+	stderr, err := worker.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if worker.ProcessState == nil {
+			worker.Process.Kill()
+			worker.Wait()
+		}
+	}()
+	scanner := bufio.NewScanner(stderr)
+	signaled, canceled, announced := false, false, false
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !signaled && strings.Contains(line, "SSH host key fingerprint") {
+			if err := worker.Process.Signal(syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			signaled = true
+		}
+		canceled = canceled || strings.Contains(line, "context canceled")
+		announced = announced || strings.Contains(line, "listening for SSH")
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.Wait(); err == nil || !signaled || !canceled || announced || childCtx.Err() != nil {
+		t.Fatalf("startup shutdown: signaled=%t canceled=%t announced=%t exit=%v", signaled, canceled, announced, err)
 	}
 }

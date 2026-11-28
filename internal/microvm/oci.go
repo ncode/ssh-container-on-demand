@@ -95,7 +95,7 @@ func prepareCachedRootFS(ctx context.Context, cache string, img v1.Image, digest
 		}
 	}()
 	log.Printf("preparing OCI image %s", digest)
-	if err := stage.write(img); err != nil {
+	if err := stage.write(ctx, img); err != nil {
 		return "", fmt.Errorf("export OCI root filesystem: %w", err)
 	}
 	if err := ctx.Err(); err != nil {

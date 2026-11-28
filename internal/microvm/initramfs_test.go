@@ -4,11 +4,16 @@ package microvm
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"errors"
+	"github.com/ncode/ssh-container-on-demand/internal/guestconfig"
+	"golang.org/x/crypto/ssh"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -88,5 +93,51 @@ func TestArchivePreparationInterrupted(t *testing.T) {
 	files, err := os.ReadDir(dir)
 	if err != nil || len(files) != 0 {
 		t.Fatalf("interrupted archive left %d names: %v", len(files), err)
+	}
+}
+
+func TestPublicKeyInputs(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := PrepareInitramfs(t.Context(), fifo, guestconfig.Account{}); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "microvm.ssh_public_key") {
+			t.Fatal(err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		f, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if err == nil {
+			f.Close()
+		}
+		t.Fatal("public-key FIFO blocked startup")
+	}
+	name := filepath.Join(dir, "key")
+	key, err := ssh.NewPublicKey(make(ed25519.PublicKey, ed25519.PublicKeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := ssh.MarshalAuthorizedKey(key)
+	if err := os.WriteFile(name, append(data, bytes.Repeat([]byte(" "), 1<<20)...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareInitramfs(t.Context(), name, guestconfig.Account{}); err == nil || !strings.Contains(err.Error(), "microvm.ssh_public_key") {
+		t.Fatal("oversized key", err)
+	}
+	if err := os.WriteFile(name, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(name, name+".link"); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{name, name + ".link"} {
+		got, err := readPublicKeyFile(path)
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatal("valid key", err)
+		}
 	}
 }

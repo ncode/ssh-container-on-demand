@@ -4,12 +4,12 @@ package microvm
 
 import (
 	"archive/tar"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"maps"
-	"os"
 	"path"
 	"slices"
 	"strings"
@@ -25,21 +25,21 @@ type imageEntry struct {
 	layer  int
 }
 
-func exportRootFS(img v1.Image, out io.Writer) error {
+func exportRootFS(ctx context.Context, img v1.Image, out io.Writer) error {
 	layers, err := img.Layers()
 	if err != nil {
 		return err
 	}
 	files := make(map[string]*imageEntry)
 	for i, layer := range layers {
-		if err := mergeImageLayer(layer, i, files, indexBudget{maxIndexEntries, maxIndexBytes}); err != nil {
+		if err := mergeImageLayer(ctx, layer, i, files, indexBudget{maxIndexEntries, maxIndexBytes}); err != nil {
 			return fmt.Errorf("apply OCI layer %d (metadata limits %d entries, %d MiB): %w", i+1, maxIndexEntries, maxIndexBytes>>20, err)
 		}
 	}
-	if err := validateFinalNames(files); err != nil {
+	if err := validateFinalNames(ctx, files); err != nil {
 		return err
 	}
-	return writeImageTar(out, files, layers)
+	return writeImageTar(ctx, out, files, layers)
 }
 
 // The fixed charge covers the entry, map slots and temporary link/export indexes.
@@ -69,7 +69,7 @@ func (b *indexBudget) take(name string, h *tar.Header) error {
 	return nil
 }
 
-func mergeImageLayer(layer v1.Layer, index int, files map[string]*imageEntry, budget indexBudget) error {
+func mergeImageLayer(ctx context.Context, layer v1.Layer, index int, files map[string]*imageEntry, budget indexBudget) error {
 	// Recount surviving names and distinct headers. Deleted names and resolved
 	// link records from the previous layer no longer occupy the index.
 	seen := make(map[*imageEntry]bool)
@@ -93,6 +93,9 @@ func mergeImageLayer(layer v1.Layer, index int, files map[string]*imageEntry, bu
 	opaque := make(map[string]bool)
 	reader := tar.NewReader(stream)
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		header, err := reader.Next()
 		if err == io.EOF {
 			break
@@ -150,7 +153,7 @@ func mergeImageLayer(layer v1.Layer, index int, files map[string]*imageEntry, bu
 	}
 	for name, entry := range additions {
 		if entry.header.Typeflag == tar.TypeLink {
-			if _, err := resolveImageLink(files, name); err != nil {
+			if _, err := resolveImageLink(ctx, files, name); err != nil {
 				return err
 			}
 		}
@@ -175,8 +178,11 @@ func ensureImageDirs(files map[string]*imageEntry, dir string, layer int, budget
 	return nil
 }
 
-func validateFinalNames(files map[string]*imageEntry) error {
+func validateFinalNames(ctx context.Context, files map[string]*imageEntry) error {
 	for name, entry := range files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// The index includes every implicit directory as a separate entry.
 		if n := len(path.Base(name)); n > 255 {
 			return fmt.Errorf("OCI path %q has a %d-byte component (limit 255)", name, n)
@@ -202,11 +208,14 @@ func validateSymlink(name string, h *tar.Header) error {
 }
 
 // Flattened archives can contain forward hard links, including in older caches.
-func readFinalArchive(f *os.File) (map[string]*imageEntry, error) {
+func readFinalArchive(ctx context.Context, f io.ReaderAt) (map[string]*imageEntry, error) {
 	files := make(map[string]*imageEntry)
 	budget := indexBudget{maxIndexEntries, maxIndexBytes}
 	reader := tar.NewReader(io.NewSectionReader(f, 0, maxRootFSBytes))
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		h, err := reader.Next()
 		if err == io.EOF {
 			break
@@ -228,16 +237,19 @@ func readFinalArchive(f *os.File) (map[string]*imageEntry, error) {
 		files[name] = &imageEntry{header: *h}
 	}
 	for name, entry := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if err := ensureImageDirs(files, path.Dir(name), 0, &budget); err != nil {
 			return nil, err
 		}
 		if entry.header.Typeflag == tar.TypeLink {
-			if _, err := resolveImageLink(files, name); err != nil {
+			if _, err := resolveImageLink(ctx, files, name); err != nil {
 				return nil, err
 			}
 		}
 	}
-	return files, validateFinalNames(files)
+	return files, validateFinalNames(ctx, files)
 }
 
 func hiddenByLayer(name string, additions map[string]*imageEntry, deleted, opaque map[string]bool) bool {
@@ -251,11 +263,14 @@ func hiddenByLayer(name string, additions map[string]*imageEntry, deleted, opaqu
 	return false
 }
 
-func resolveImageLink(files map[string]*imageEntry, name string) (*imageEntry, error) {
+func resolveImageLink(ctx context.Context, files map[string]*imageEntry, name string) (*imageEntry, error) {
 	seen := make(map[string]bool)
 	var links []string
 	target := name
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		entry := files[target]
 		if entry == nil || entry.header.Typeflag == tar.TypeDir || seen[target] {
 			return nil, fmt.Errorf("unresolved OCI hard link %q to %q", name, target)
@@ -275,12 +290,15 @@ func resolveImageLink(files map[string]*imageEntry, name string) (*imageEntry, e
 	}
 }
 
-func writeImageTar(out io.Writer, files map[string]*imageEntry, layers []v1.Layer) error {
+func writeImageTar(ctx context.Context, out io.Writer, files map[string]*imageEntry, layers []v1.Layer) error {
 	limited := &archiveWriter{out: out, available: maxRootFSBytes}
 	writer := tar.NewWriter(limited)
 	names := make(map[*imageEntry]string)
 	payloads := make(map[int]map[string]string)
 	for _, name := range slices.Sorted(maps.Keys(files)) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		entry := files[name]
 		if first, linked := names[entry]; linked {
 			header := &tar.Header{Name: name, Linkname: first, Typeflag: tar.TypeLink, Format: tar.FormatPAX}
@@ -306,7 +324,7 @@ func writeImageTar(out io.Writer, files map[string]*imageEntry, layers []v1.Laye
 	for i := range layers {
 		entries := payloads[i]
 		if len(entries) != 0 {
-			if err := writeLayerPayloads(writer, layers[i], entries); err != nil {
+			if err := writeLayerPayloads(ctx, writer, layers[i], entries); err != nil {
 				return fmt.Errorf("write OCI layer %d payloads: %w", i+1, err)
 			}
 		}
@@ -315,7 +333,7 @@ func writeImageTar(out io.Writer, files map[string]*imageEntry, layers []v1.Laye
 }
 
 // Reopen only layers with surviving payloads and stream them into the capped archive.
-func writeLayerPayloads(writer *tar.Writer, layer v1.Layer, entries map[string]string) error {
+func writeLayerPayloads(ctx context.Context, writer *tar.Writer, layer v1.Layer, entries map[string]string) error {
 	stream, err := layer.Uncompressed()
 	if err != nil {
 		return err
@@ -323,6 +341,9 @@ func writeLayerPayloads(writer *tar.Writer, layer v1.Layer, entries map[string]s
 	defer stream.Close()
 	reader := tar.NewReader(stream)
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		header, err := reader.Next()
 		if err == io.EOF {
 			break

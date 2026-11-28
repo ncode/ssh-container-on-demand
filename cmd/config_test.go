@@ -3,6 +3,10 @@
 package cmd
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -155,5 +159,20 @@ func TestDefaultConfigDiagnostics(t *testing.T) {
 				t.Fatalf("command output %q, exit %v", output, err)
 			}
 		})
+	}
+}
+
+func TestCanceledStartupSuppressesListener(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var logged bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logged)
+	defer log.SetOutput(previous)
+	if err := listenAndServe(ctx, "invalid listen address", nil); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if logged.Len() != 0 {
+		t.Fatal("canceled startup published readiness", logged.String())
 	}
 }

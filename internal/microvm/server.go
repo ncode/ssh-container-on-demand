@@ -54,7 +54,7 @@ type Server struct {
 }
 
 // NewServer validates the shared root filesystem and resolves the worker executable before serving.
-func NewServer(image, kernel, initrd *os.File, resources Resources, maxConnections int, bootTimeout time.Duration) (*Server, error) {
+func NewServer(ctx context.Context, image, kernel, initrd *os.File, resources Resources, maxConnections int, bootTimeout time.Duration) (*Server, error) {
 	if image == nil {
 		return nil, errors.New("cached root filesystem path is empty")
 	}
@@ -73,7 +73,7 @@ func NewServer(image, kernel, initrd *os.File, resources Resources, maxConnectio
 		if err != nil {
 			return nil, err
 		}
-		plan, err := planRAMRoot(image, page)
+		plan, err := planRAMRoot(ctx, image, page)
 		if err != nil {
 			return nil, err
 		}
@@ -86,11 +86,11 @@ func NewServer(image, kernel, initrd *os.File, resources Resources, maxConnectio
 		if err != nil {
 			return nil, err
 		}
-		plan, err := planRootDisk(image, resources.DiskSizeMiB)
+		plan, err := planRootDisk(ctx, image, resources.DiskSizeMiB)
 		if err != nil {
 			return nil, fmt.Errorf("plan writable root disk: %w", err)
 		}
-		if err := plan.validate(resources.DiskSizeMiB); err != nil {
+		if err := plan.validate(ctx, resources.DiskSizeMiB); err != nil {
 			return nil, err
 		}
 		resources.RootInodes = plan.inodes

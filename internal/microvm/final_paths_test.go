@@ -56,7 +56,7 @@ func TestFinalRootPaths(t *testing.T) {
 					}
 				}
 			}
-			check(exportRootFS(image, io.Discard))
+			check(exportRootFS(t.Context(), image, io.Discard))
 			raw, err := layer.Uncompressed()
 			if err != nil {
 				t.Fatal(err)
@@ -73,9 +73,9 @@ func TestFinalRootPaths(t *testing.T) {
 			if err = f.Close(); err != nil {
 				t.Fatal(err)
 			}
-			_, err = planRAMRoot(openTestArchive(t, archive), 4096)
+			_, err = planRAMRoot(t.Context(), openTestArchive(t, archive), 4096)
 			check(err)
-			_, err = planRootDisk(openTestArchive(t, archive), 512)
+			_, err = planRootDisk(t.Context(), openTestArchive(t, archive), 512)
 			check(err)
 		})
 	}
@@ -84,7 +84,7 @@ func TestFinalRootPaths(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := exportRootFS(image, io.Discard); err != nil {
+		if err := exportRootFS(t.Context(), image, io.Discard); err != nil {
 			t.Fatal(err)
 		}
 	}

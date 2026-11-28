@@ -26,7 +26,7 @@ func exportTestRootFS(img v1.Image, path string) error {
 	if err != nil {
 		return err
 	}
-	if err := errors.Join(exportRootFS(img, f), f.Close()); err != nil {
+	if err := errors.Join(exportRootFS(context.Background(), img, f), f.Close()); err != nil {
 		return errors.Join(err, os.Remove(path))
 	}
 	return nil
@@ -391,7 +391,7 @@ func TestImageIndexBudget(t *testing.T) {
 			files := make(map[string]*imageEntry)
 			var err error
 			for i, l := range tc.layers {
-				err = mergeImageLayer(l, i, files, indexBudget{tc.entries, tc.bytes})
+				err = mergeImageLayer(t.Context(), l, i, files, indexBudget{tc.entries, tc.bytes})
 				if err != nil {
 					break
 				}

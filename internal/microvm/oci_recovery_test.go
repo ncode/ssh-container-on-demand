@@ -86,7 +86,7 @@ func TestExportProcess(t *testing.T) {
 		}
 		img = pausedPayloadImage{img, &pausedPayloadLayer{Layer: layers[0]}}
 	}
-	if err := s.write(img); err != nil {
+	if err := s.write(t.Context(), img); err != nil {
 		t.Fatal(err)
 	}
 	if point == "complete" {
@@ -242,7 +242,7 @@ func TestExportRecoveryBoundaries(t *testing.T) {
 	img, digest := recoveryImage(t, "original")
 	other, otherDigest := recoveryImage(t, "other")
 	var expected bytes.Buffer
-	if err := exportRootFS(img, &expected); err != nil {
+	if err := exportRootFS(t.Context(), img, &expected); err != nil {
 		t.Fatal(err)
 	}
 	for _, phase := range []string{"registered", "midwrite", "complete", "published"} {
@@ -339,7 +339,7 @@ func TestRecoveryWhileExporting(t *testing.T) {
 				t.Fatal("published inode changed", err)
 			}
 			var want bytes.Buffer
-			if err := exportRootFS(img, &want); err != nil {
+			if err := exportRootFS(t.Context(), img, &want); err != nil {
 				t.Fatal(err)
 			}
 			got, err := io.ReadAll(held)
@@ -348,7 +348,7 @@ func TestRecoveryWhileExporting(t *testing.T) {
 			}
 			liveImg, liveID := recoveryImage(t, "live")
 			want.Reset()
-			if err := exportRootFS(liveImg, &want); err != nil {
+			if err := exportRootFS(t.Context(), liveImg, &want); err != nil {
 				t.Fatal(err)
 			}
 			got, err = os.ReadFile(filepath.Join(cache, "rootfs-v3-"+liveID.Algorithm+"-"+liveID.Hex+".tar"))
