@@ -220,6 +220,17 @@ func testArchiveLifetime(t *testing.T, ctx context.Context, binary, kernel, imag
 	active := survivor.authenticate(t, first)
 	peer := survivor.authenticate(t, second)
 	peer.Close()
+	t.Run("launch-handoff", func(t *testing.T) {
+		archives, err := filepath.Glob(filepath.Join(fixtureHostCache(home), "rootfs-v3-*.tar"))
+		if err != nil || len(archives) != 1 {
+			t.Fatal("expected one shared canonical archive", err)
+		}
+		checkWorkerHandoff(t, archives[0], func(t *testing.T) {
+			if out, err := realGuestCommand(active, "echo alive"); err != nil || out != "alive" {
+				t.Fatal("independent guest failed", err)
+			}
+		})
+	})
 	for _, phase := range []string{"idle", "boot", "relay", "interrupted-authentication"} {
 		t.Run(phase, func(t *testing.T) {
 			selected := image

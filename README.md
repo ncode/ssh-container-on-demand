@@ -55,7 +55,8 @@ sequenceDiagram
 
     Note over C,G: 2. Each admitted connection
     C->>S: Open TCP connection
-    S->>W: Start worker<br/>with a random hostname
+    S->>W: Start worker with lifetime and startup pipes
+    W->>S: Report worker-owned state directory
     Note over W,G: Attach read-only rootfs archive<br/>and a private disk by default
     W->>G: Boot kernel and Go init<br/>using the host hypervisor
     G->>G: Set hostname<br/>Unpack image and provision account
@@ -67,7 +68,7 @@ sequenceDiagram
     Note over C,G: 3. Teardown
     C-->>S: Disconnect
     S->>W: Cancel and reap worker
-    S->>S: Delete VM state and disk
+    W->>W: Delete VM state and disk
 ```
 
 - **Shared across guests:** `serve` resolves the image at startup and reuses a flattened archive by digest. The archive (limited to 1 GiB) and the stable SSH host key are stored in the user's cache directory. Each server prepares its initramfs in an unlinked file and passes a read-only descriptor to its workers. The operating system releases it when its last user exits. Older releases could leave named `sshvm-initramfs-*.cpio` files in the temporary directory. Remove an old file individually after confirming the server that created it and its workers have stopped. Keep the cached host key for subsequent logins.

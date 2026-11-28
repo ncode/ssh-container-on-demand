@@ -113,28 +113,28 @@ func init() {
 	serve.Flags().DurationVar(&bootTimeout, "boot-timeout", 30*time.Second, "time to wait for guest SSH")
 	rootCmd.AddCommand(serve)
 	worker := &cobra.Command{
-		Use:               microvm.WorkerCommand + " STATE_DIR KERNEL ROOTFS CPUS MEMORY_MIB DISK_SIZE_MIB HOSTNAME ROOT_INODES",
+		Use:               microvm.WorkerCommand + " KERNEL ROOTFS CPUS MEMORY_MIB DISK_SIZE_MIB ROOT_INODES",
 		Hidden:            true,
-		Args:              cobra.ExactArgs(8),
+		Args:              cobra.ExactArgs(6),
 		PersistentPreRunE: func(_ *cobra.Command, _ []string) error { return nil }, // The parent owns configuration.
 		RunE: func(_ *cobra.Command, args []string) error {
-			cpus, err := strconv.ParseUint(args[3], 10, 64)
+			cpus, err := strconv.ParseUint(args[2], 10, 64)
 			if err != nil {
 				return fmt.Errorf("worker CPU count: %w", err)
 			}
-			memory, err := strconv.ParseUint(args[4], 10, 64)
+			memory, err := strconv.ParseUint(args[3], 10, 64)
 			if err != nil {
 				return fmt.Errorf("worker memory: %w", err)
 			}
-			disk, err := strconv.ParseUint(args[5], 10, 64)
+			disk, err := strconv.ParseUint(args[4], 10, 64)
 			if err != nil {
 				return fmt.Errorf("worker disk size: %w", err)
 			}
-			inodes, err := strconv.ParseUint(args[7], 10, 32)
+			inodes, err := strconv.ParseUint(args[5], 10, 32)
 			if err != nil {
 				return fmt.Errorf("worker root inodes: %w", err)
 			}
-			return microvm.RunWorker(args[0], args[1], args[2], microvm.Resources{CPUs: cpus, MemoryMiB: memory, DiskSizeMiB: disk, RootInodes: uint32(inodes)}, args[6])
+			return microvm.RunWorker(args[0], args[1], microvm.Resources{CPUs: cpus, MemoryMiB: memory, DiskSizeMiB: disk, RootInodes: uint32(inodes)})
 		},
 	}
 	rootCmd.AddCommand(worker)

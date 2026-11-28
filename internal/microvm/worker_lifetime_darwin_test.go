@@ -12,8 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
-	"strings"
+
 	"syscall"
 	"testing"
 	"time"
@@ -26,12 +25,7 @@ func TestWorkerSurvivesOnlyWithParent(t *testing.T) {
 	}
 	start := func(t *testing.T, phase string) (*exec.Cmd, string, int) {
 		t.Helper()
-		dir, err := os.MkdirTemp("/tmp", stateDirPrefix)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(dir) })
-		parent := exec.Command(executable, "-test.run=^TestWorkerLifetimeHelper$", "--", "parent", phase, dir)
+		parent := exec.Command(executable, "-test.run=^TestWorkerLifetimeHelper$", "--", "parent", phase)
 		ready, err := parent.StdoutPipe()
 		if err != nil {
 			t.Fatal(err)
@@ -53,9 +47,10 @@ func TestWorkerSurvivesOnlyWithParent(t *testing.T) {
 		}()
 		select {
 		case line := <-pidLine:
-			pid, err := strconv.Atoi(strings.TrimSpace(line))
-			if err != nil || pid < 2 {
-				t.Fatalf("invalid worker PID %q", line)
+			var pid int
+			var dir string
+			if _, err := fmt.Sscan(line, &pid, &dir); err != nil || pid < 2 || filepath.Dir(dir) != "/tmp" {
+				t.Fatalf("invalid worker reply %q", line)
 			}
 			return parent, dir, pid
 		case <-time.After(5 * time.Second):
@@ -125,37 +120,45 @@ func TestWorkerLifetimeHelper(t *testing.T) {
 			break
 		}
 	}
-	if len(args) != 3 {
+	if len(args) != 2 {
 		return
 	}
-	role, phase, dir := args[0], args[1], args[2]
+	role, phase := args[0], args[1]
 	if role == "parent" {
 		reader, writer, err := os.Pipe()
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer writer.Close()
-		state, err := os.Open(dir)
+		report, startup, err := os.Pipe()
 		if err != nil {
 			t.Fatal(err)
 		}
-		child := exec.Command(os.Args[0], "-test.run=^TestWorkerLifetimeHelper$", "--", "worker", phase, dir)
-		child.ExtraFiles = []*os.File{reader, state}
+		defer report.Close()
+		child := exec.Command(os.Args[0], "-test.run=^TestWorkerLifetimeHelper$", "--", "worker", phase)
+		child.ExtraFiles = []*os.File{reader, startup}
 		child.Stderr = os.Stderr
 		err = child.Start()
 		reader.Close()
-		state.Close()
+		startup.Close()
 		if err != nil {
 			t.Fatal(err)
 		}
-		fmt.Fprintln(os.Stdout, child.Process.Pid)
+		dir, err := receiveWorkerState(t.Context(), report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writer.Write([]byte{1}); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintln(os.Stdout, child.Process.Pid, dir)
 		_ = child.Wait()
 		return
 	}
 	parent, state := os.NewFile(3, "parent-lifetime"), os.NewFile(4, "worker-state")
 	defer parent.Close()
 	defer state.Close()
-	if err := runOwnedWorker(dir, parent, state, func(ctx context.Context) error {
+	if err := runOwnedWorker(parent, func(_ context.Context, dir string) error { return sendWorkerState(state, dir) }, func(ctx context.Context, dir string) error {
 		if err := os.WriteFile(filepath.Join(dir, "rootfs.ext4"), nil, 0600); err != nil {
 			return err
 		}

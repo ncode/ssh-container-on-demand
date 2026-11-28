@@ -145,11 +145,10 @@ func observeGuest(t *testing.T, s *packagedService) (net.Conn, *observedGuest) {
 			t.Fatalf("guest allocation not observed (worker captured=%t)", g.worker.start != 0)
 		}
 		if g.worker.start == 0 {
-			pid, state, err := findChild(ctx, s.cmd.Process.Pid, func(args []string) string {
-				for i, arg := range args[:len(args)-1] {
-					state := args[i+1]
-					if arg == WorkerCommand && filepath.Dir(state) == "/tmp" && strings.HasPrefix(filepath.Base(state), stateDirPrefix) {
-						return state
+			pid, _, err := findChild(ctx, s.cmd.Process.Pid, func(args []string) string {
+				for _, arg := range args {
+					if arg == WorkerCommand {
+						return arg
 					}
 				}
 				return ""
@@ -158,14 +157,19 @@ func observeGuest(t *testing.T, s *packagedService) (net.Conn, *observedGuest) {
 				t.Fatal(err)
 			}
 			if pid != 0 {
-				g.state = state
 				g.worker, err = observePID(pid)
 				if err != nil {
 					t.Fatal(err)
 				}
 			}
 		}
-		if g.worker.start != 0 {
+		if g.worker.start != 0 && g.state == "" {
+			g.state, err = workerStatePath(ctx, g.worker.pid)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if g.state != "" {
 			g.backend, err = nativeBackend(ctx, *g)
 			if err != nil {
 				t.Fatal(err)
@@ -176,4 +180,17 @@ func observeGuest(t *testing.T, s *packagedService) (net.Conn, *observedGuest) {
 		}
 	}
 	return conn, g
+}
+
+func observedStatePath(name string) string {
+	name = strings.TrimPrefix(name, "/private")
+	base := filepath.Base(name)
+	suffix, ok := strings.CutPrefix(base, stateDirPrefix)
+	if !ok || filepath.Dir(name) != "/tmp" {
+		return ""
+	}
+	if _, err := strconv.ParseUint(suffix, 10, 32); err != nil {
+		return ""
+	}
+	return name
 }

@@ -43,3 +43,24 @@ func nativeBackend(ctx context.Context, g observedGuest) (processID, error) {
 	}
 	return observePID(pid)
 }
+
+func workerStatePath(_ context.Context, pid int) (string, error) {
+	dir := fmt.Sprintf("/proc/%d/fd", pid)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	for _, entry := range entries {
+		name, err := os.Readlink(filepath.Join(dir, entry.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if state := observedStatePath(name); state != "" {
+			return state, nil
+		}
+	}
+	return "", nil
+}

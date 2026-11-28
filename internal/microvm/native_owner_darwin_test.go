@@ -60,3 +60,18 @@ func nativeBackend(ctx context.Context, g observedGuest) (processID, error) {
 	}
 	return processID{}, nil
 }
+
+func workerStatePath(ctx context.Context, pid int) (string, error) {
+	out, err := exec.CommandContext(ctx, "lsof", "-nP", "-a", "-p", strconv.Itoa(pid), "-Fn").Output()
+	if err != nil {
+		return "", err
+	}
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if name, ok := strings.CutPrefix(line, "n"); ok {
+			if state := observedStatePath(name); state != "" {
+				return state, nil
+			}
+		}
+	}
+	return "", nil
+}

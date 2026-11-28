@@ -15,7 +15,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if len(os.Args) == 10 && os.Args[1] == WorkerCommand {
+	if len(os.Args) == 8 && os.Args[1] == WorkerCommand {
 		os.Args = append([]string{os.Args[0], "-test.run=^TestMicroVMWorkerHelper$", "--"}, os.Args[1:]...)
 	}
 	os.Exit(m.Run())
@@ -146,72 +146,65 @@ func TestMicroVMWorkerHelper(t *testing.T) {
 	if args == nil {
 		return
 	}
-	if len(args) != 9 || args[0] != WorkerCommand {
+	if len(args) != 7 || args[0] != WorkerCommand {
 		t.Fatalf("unexpected worker arguments: %q", args)
 	}
-	if got := strings.Join(args[4:7], " "); got != "2 768 384" {
+	if got := strings.Join(args[3:6], " "); got != "2 768 384" {
 		t.Fatalf("worker resources = %q", got)
 	}
-	dir := args[1]
-	parent := os.NewFile(3, "parent-lifetime")
+	parent := os.NewFile(3, "lifetime")
 	defer parent.Close()
-	if info, err := parent.Stat(); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
-		t.Fatalf("parent lifetime descriptor is not a pipe: %v", err)
-	}
-	owned := os.NewFile(4, "worker-state")
-	defer owned.Close()
-	info, err := owned.Stat()
+	report := os.NewFile(4, "worker-startup")
+	defer report.Close()
+	err := runOwnedWorker(parent, func(_ context.Context, dir string) error { return sendWorkerState(report, dir) }, func(ctx context.Context, dir string) error {
+		boot := os.NewFile(5, "initramfs")
+		defer boot.Close()
+		fixture := make([]byte, 12)
+		if _, err := boot.ReadAt(fixture, 0); err != nil || string(fixture) != "boot fixture" {
+			t.Fatalf("boot descriptor: %v", err)
+		}
+		data, err := os.ReadFile(args[2])
+		if err != nil || string(data) != "base" {
+			t.Fatalf("root filesystem = %q, error = %v", data, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "session"), []byte("changed"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		listener, err := net.Listen("unix", filepath.Join(dir, "ssh.sock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		stop := context.AfterFunc(ctx, func() { listener.Close() })
+		defer stop()
+		first, err := listener.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		first.Close()
+		conn, err := listener.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
+		if _, err := io.WriteString(conn, "SSH-testvm\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		line, err := bufio.NewReader(conn).ReadString('\n')
+		if err != nil || line != "SSH-client\r\n" {
+			t.Fatalf("client banner = %q, error = %v", line, err)
+		}
+		if _, err := fmt.Fprintln(conn, dir); err != nil {
+			t.Fatal(err)
+		}
+		conn.SetDeadline(time.Time{})
+		if _, err := io.Copy(io.Discard, conn); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	})
 	if err != nil {
-		t.Fatal(err)
-	}
-	pathInfo, err := os.Stat(dir)
-	if err != nil || !os.SameFile(info, pathInfo) {
-		t.Fatalf("worker state descriptor does not identify its directory: %v", err)
-	}
-	if hostname := args[7]; !hostnamePattern.MatchString(hostname) || !strings.HasSuffix(hostname, "-"+strings.TrimPrefix(filepath.Base(dir), stateDirPrefix)) {
-		t.Fatalf("worker hostname = %q for state %q", hostname, dir)
-	}
-	boot := os.NewFile(5, "initramfs")
-	defer boot.Close()
-	fixture := make([]byte, 12)
-	if _, err := boot.ReadAt(fixture, 0); err != nil || string(fixture) != "boot fixture" {
-		t.Fatalf("boot descriptor: %v", err)
-	}
-	data, err := os.ReadFile(args[3])
-	if err != nil || string(data) != "base" {
-		t.Fatalf("root filesystem = %q, error = %v", data, err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "session"), []byte("changed"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	listener, err := net.Listen("unix", filepath.Join(dir, "ssh.sock"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	first, err := listener.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	first.Close()
-	conn, err := listener.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(10 * time.Second))
-	if _, err := io.WriteString(conn, "SSH-testvm\r\n"); err != nil {
-		t.Fatal(err)
-	}
-	line, err := bufio.NewReader(conn).ReadString('\n')
-	if err != nil || line != "SSH-client\r\n" {
-		t.Fatalf("client banner = %q, error = %v", line, err)
-	}
-	if _, err := fmt.Fprintln(conn, dir); err != nil {
-		t.Fatal(err)
-	}
-	conn.SetDeadline(time.Time{})
-	if _, err := io.Copy(io.Discard, conn); err != nil {
 		t.Fatal(err)
 	}
 }

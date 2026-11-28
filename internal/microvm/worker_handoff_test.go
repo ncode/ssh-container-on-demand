@@ -1,0 +1,317 @@
+//go:build linux || (darwin && cgo)
+
+package microvm
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestWorkerHandoffFrame(t *testing.T) {
+	for _, frame := range []string{"", "sshvm-123", "../sshvm-123\n", "sshvm-123\nextra", "sshvm-4294967296\n"} {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.WriteString(writer, frame)
+		writer.Close()
+		_, err = receiveWorkerState(t.Context(), reader)
+		reader.Close()
+		if err == nil {
+			t.Errorf("accepted incomplete or invalid frame %q", frame)
+		}
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := receiveWorkerState(ctx, reader); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+}
+
+func handoffMarker(t *testing.T, scratch, name, value string) {
+	t.Helper()
+	path := filepath.Join(scratch, name)
+	if err := os.WriteFile(path+".tmp", []byte(value), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".tmp", path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func awaitMarker(t *testing.T, scratch, name string) string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		b, err := os.ReadFile(filepath.Join(scratch, name))
+		if err == nil {
+			return string(b)
+		}
+		if !errors.Is(err, os.ErrNotExist) || time.Now().After(deadline) {
+			t.Fatalf("waiting for %s: %v", name, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestHandoffProcess(t *testing.T) {
+	role, phase, scratch := os.Getenv("SSHVM_HANDOFF_ROLE"), os.Getenv("SSHVM_HANDOFF_PHASE"), os.Getenv("SSHVM_HANDOFF_SCRATCH")
+	if role == "" {
+		return
+	}
+	if role == "server" {
+		boot, err := anonymousArchive(strings.NewReader("boot fixture"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer boot.Close()
+		server := Server{executable: os.Args[0], image: os.Getenv("SSHVM_HANDOFF_IMAGE"), initrd: boot, maxConnections: 1, bootTimeout: 8 * time.Second}
+		if server.image != "" {
+			configured, err := NewServer(server.image, os.Getenv("SSHVM_TEST_KERNEL"), boot, Resources{CPUs: 1, MemoryMiB: 768}, 1, 8*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server = *configured
+		}
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		handoffMarker(t, scratch, "address", listener.Addr().String())
+		first := true
+		err = server.serve(t.Context(), listener, func(cmd *exec.Cmd) error {
+			fault := phase
+			if !first {
+				fault = "ready"
+			}
+			first = false // The fixture admits one connection at a time.
+			if fault == "before-spawn" {
+				for _, f := range cmd.ExtraFiles[:2] {
+					info, e := f.Stat()
+					if e != nil || info.Mode()&os.ModeNamedPipe == 0 {
+						return errors.New("expected anonymous startup descriptors")
+					}
+				}
+				handoffMarker(t, scratch, "boundary", "before")
+				select {}
+			}
+			if fault == "exec-failure" {
+				cmd.Path = filepath.Join(scratch, "missing-worker")
+				err := cmd.Start()
+				handoffMarker(t, scratch, "boundary", "exec")
+				return err
+			}
+			cmd.Args = []string{os.Args[0], "-test.run=^TestHandoffProcess$"}
+			cmd.Env = append(os.Environ(), "SSHVM_HANDOFF_ROLE=worker", "SSHVM_HANDOFF_PHASE="+fault)
+			return cmd.Start()
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	parent, report := os.NewFile(3, "lifetime"), os.NewFile(4, "startup")
+	defer parent.Close()
+	defer report.Close()
+	err := runOwnedWorker(parent, func(ctx context.Context, dir string) error {
+		if phase == "ready" {
+			return sendWorkerState(report, dir)
+		}
+		if phase == "partial" || phase == "cancel" || phase == "truncated" {
+			if _, err := report.WriteString(filepath.Base(dir)); err != nil {
+				return err
+			}
+		}
+		id, err := observePID(os.Getpid())
+		if err != nil || id.start == 0 {
+			return fmt.Errorf("read worker identity: %v", err)
+		}
+		handoffMarker(t, scratch, "boundary", fmt.Sprintf("%d %d %s", id.pid, id.start, dir))
+		if phase == "truncated" {
+			return report.Close()
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}, func(ctx context.Context, dir string) error {
+		if phase != "ready" {
+			return errors.New("backend started before handoff")
+		}
+		ln, err := net.Listen("unix", filepath.Join(dir, "ssh.sock"))
+		if err != nil {
+			return err
+		}
+		defer ln.Close()
+		stop := context.AfterFunc(ctx, func() { ln.Close() })
+		defer stop()
+		c, err := ln.Accept()
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		if runtime.GOOS == "linux" {
+			request, err := bufio.NewReader(c).ReadString('\n')
+			if err != nil || request != "CONNECT 22\n" {
+				return errors.New("expected vsock connection request")
+			}
+			if _, err := io.WriteString(c, "OK 123\n"); err != nil {
+				return err
+			}
+		}
+		if _, err = io.WriteString(c, "SSH-handoff-ready\n"); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	if err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkerHandoffLifecycle(t *testing.T) { checkWorkerHandoff(t, "", nil) }
+
+func checkWorkerHandoff(t *testing.T, image string, independent func(*testing.T)) {
+	t.Helper()
+	for _, phase := range []string{"before-spawn", "after-create", "partial", "exec-failure", "truncated", "cancel", "replacement"} {
+		t.Run(phase, func(t *testing.T) {
+			scratch := t.TempDir()
+			p := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestHandoffProcess$")
+			p.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0", "SSHVM_HANDOFF_ROLE=server", "SSHVM_HANDOFF_PHASE="+phase, "SSHVM_HANDOFF_SCRATCH="+scratch, "SSHVM_HANDOFF_IMAGE="+image)
+			p.Stderr = os.Stderr
+			if err := p.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if p.ProcessState == nil {
+					p.Process.Kill()
+					p.Wait()
+				}
+			})
+			address := awaitMarker(t, scratch, "address")
+			dial := func() net.Conn {
+				c, err := net.DialTimeout("tcp", address, time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { c.Close() })
+				c.SetDeadline(time.Now().Add(5 * time.Second))
+				return c
+			}
+			var before map[string]bool
+			if phase == "before-spawn" {
+				before = stateNames(t)
+			}
+			conn := dial()
+			event := awaitMarker(t, scratch, "boundary")
+			if phase == "before-spawn" {
+				after := stateNames(t)
+				for name := range before {
+					delete(after, name)
+				}
+				if len(after) > 0 {
+					t.Fatalf("%d new VM directories before worker spawn", len(after))
+				}
+				pid, _, err := findChild(t.Context(), p.Process.Pid, func([]string) string { return "child" })
+				if err != nil || pid != 0 {
+					t.Fatal("unexpected child before spawn", err)
+				}
+			}
+			g := observedGuest{}
+			if phase != "before-spawn" && phase != "exec-failure" {
+				if _, err := fmt.Sscan(event, &g.worker.pid, &g.worker.start, &g.state); err != nil || g.worker.start == 0 || observedStatePath(g.state) == "" {
+					t.Fatalf("unexpected worker state %q", event)
+				}
+			}
+			if phase == "replacement" {
+				dir := g.state
+				if err := os.Rename(dir, dir+".moved"); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.RemoveAll(dir + ".moved") })
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.RemoveAll(dir) })
+				if err := os.WriteFile(filepath.Join(dir, "keep"), []byte("retained"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				g.state = ""
+				t.Cleanup(func() {
+					if b, err := os.ReadFile(filepath.Join(dir, "keep")); err != nil || string(b) != "retained" {
+						t.Fatal("replacement removed", err)
+					}
+				})
+			}
+			start := time.Now()
+			switch phase {
+			case "before-spawn", "after-create", "partial":
+				if err := p.Process.Kill(); err != nil {
+					t.Fatal(err)
+				}
+				p.Wait()
+			case "truncated", "exec-failure":
+				var b [1]byte
+				if _, err := conn.Read(b[:]); !errors.Is(err, io.EOF) {
+					t.Fatalf("first client still open: %v", err)
+				}
+			default:
+				conn.Close()
+			}
+			if err := g.waitUntil(start.Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			elapsed := time.Since(start)
+			if p.ProcessState == nil {
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					next := dial()
+					line, _ := bufio.NewReader(next).ReadString('\n')
+					next.Close()
+					if line == "SSH-handoff-ready\n" {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("next connection did not acquire released slot")
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			if independent != nil {
+				independent(t)
+			}
+			t.Logf("handoff cleanup in %s", elapsed.Round(time.Millisecond))
+		})
+	}
+}
+
+func stateNames(t *testing.T) map[string]bool {
+	t.Helper()
+	entries, err := os.ReadDir("/tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make(map[string]bool)
+	for _, e := range entries {
+		if e.IsDir() && observedStatePath(filepath.Join("/tmp", e.Name())) != "" {
+			names[e.Name()] = true
+		}
+	}
+	return names
+}

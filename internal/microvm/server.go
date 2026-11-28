@@ -30,9 +30,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/ncode/ssh-container-on-demand/internal/proxy"
 )
@@ -104,6 +105,10 @@ func NewServer(image, kernel string, initrd *os.File, resources Resources, maxCo
 
 // Serve owns listener and waits for all guests to be reaped before returning.
 func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
+	return s.serve(ctx, listener, (*exec.Cmd).Start)
+}
+
+func (s *Server) serve(ctx context.Context, listener net.Listener, start func(*exec.Cmd) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var active sync.WaitGroup
 	defer func() {
@@ -130,7 +135,7 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 			go func(client net.Conn) {
 				defer active.Done()
 				defer func() { <-slots }()
-				if err := s.handle(ctx, client); err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+				if err := s.handle(ctx, client, start); err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 					log.Printf("microVM for %s: %v", client.RemoteAddr(), err)
 				}
 			}(client)
@@ -140,7 +145,7 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 	}
 }
 
-func (s *Server) handle(parent context.Context, client net.Conn) error {
+func (s *Server) handle(parent context.Context, client net.Conn, start func(*exec.Cmd) error) error {
 	defer client.Close()
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
@@ -152,27 +157,12 @@ func (s *Server) handle(parent context.Context, client net.Conn) error {
 	boot, stopBoot := context.WithTimeout(ctx, s.bootTimeout)
 	defer stopBoot()
 
-	// Keep the Unix socket path short regardless of TMPDIR or the image path.
-	dir, err := os.MkdirTemp("/tmp", stateDirPrefix)
+	report, startup, err := os.Pipe()
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if err := os.RemoveAll(dir); err != nil {
-			log.Printf("remove microVM state: %v", err)
-		}
-	}()
-	socket := filepath.Join(dir, "ssh.sock")
-	serial, err := os.OpenFile(filepath.Join(dir, "serial.log"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return err
-	}
-	defer serial.Close()
-	state, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer state.Close()
+	defer report.Close()
+	defer startup.Close()
 	parentReader, parentWriter, err := os.Pipe()
 	if err != nil {
 		return err
@@ -180,19 +170,18 @@ func (s *Server) handle(parent context.Context, client net.Conn) error {
 	defer parentReader.Close()
 	defer parentWriter.Close()
 	// Isolate native VM resources and allow cancellation even during native startup.
-	hostname := vmHostname(strings.TrimPrefix(filepath.Base(dir), stateDirPrefix))
-	vm := exec.CommandContext(ctx, s.executable, WorkerCommand, dir, s.kernel, s.image,
-		strconv.FormatUint(s.resources.CPUs, 10), strconv.FormatUint(s.resources.MemoryMiB, 10), strconv.FormatUint(s.resources.DiskSizeMiB, 10), hostname,
+	vm := exec.CommandContext(ctx, s.executable, WorkerCommand, s.kernel, s.image,
+		strconv.FormatUint(s.resources.CPUs, 10), strconv.FormatUint(s.resources.MemoryMiB, 10), strconv.FormatUint(s.resources.DiskSizeMiB, 10),
 		strconv.FormatUint(uint64(s.resources.RootInodes), 10))
 	vm.Stdout, vm.Stderr = os.Stderr, os.Stderr
-	vm.ExtraFiles = []*os.File{parentReader, state, s.initrd}
+	vm.ExtraFiles = []*os.File{parentReader, startup, s.initrd}
 	vm.Cancel = parentWriter.Close
 	vm.WaitDelay = 4 * time.Second
-	if err := vm.Start(); err != nil {
+	if err := start(vm); err != nil {
 		return fmt.Errorf("start microVM worker: %w", err)
 	}
 	parentReader.Close()
-	state.Close()
+	startup.Close()
 	exited := make(chan struct{})
 	var exitErr error
 	go func() {
@@ -201,7 +190,22 @@ func (s *Server) handle(parent context.Context, client net.Conn) error {
 	}()
 	defer func() { cancel(); <-exited }()
 
-	guest, err := waitForSSH(boot, socket, exited)
+	dir, err := receiveWorkerState(boot, report)
+	if err != nil {
+		return fmt.Errorf("worker startup: %w", err)
+	}
+	serial, err := os.OpenFile(filepath.Join(dir, "serial.log"), os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("open worker diagnostics: %w", err)
+	}
+	defer serial.Close()
+	if info, err := serial.Stat(); err != nil || !info.Mode().IsRegular() {
+		return errors.New("worker diagnostics must be a regular file")
+	}
+	if _, err := parentWriter.Write([]byte{1}); err != nil {
+		return fmt.Errorf("acknowledge worker startup: %w", err)
+	}
+	guest, err := waitForSSH(boot, filepath.Join(dir, "ssh.sock"), exited)
 	if err != nil {
 		if errors.Is(err, errVMExited) && exitErr != nil {
 			err = fmt.Errorf("microVM worker exited before guest SSH was ready: %w", exitErr)
