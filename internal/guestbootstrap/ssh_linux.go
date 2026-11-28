@@ -95,6 +95,10 @@ func allocateTerminal(payload []byte) (*guestTerminal, error) {
 		t.close()
 		return nil, err
 	}
+	if err := applyTerminalModes(slave, request.Modes); err != nil {
+		t.close()
+		return nil, err
+	}
 	if err := t.resize(terminalWindow{request.Width, request.Height, request.PixelWidth, request.PixelHeight}); err != nil {
 		t.close()
 		return nil, err
@@ -145,11 +149,6 @@ func handleSessionChannel(parent context.Context, ch ssh.NewChannel, account gue
 			req.Reply(true, nil)
 			go serveSession(ctx, session, account, args, term)
 			continue
-		case "env":
-			var pair struct{ Name, Value string }
-			ok = !started && ssh.Unmarshal(req.Payload, &pair) == nil
-		case "auth-agent-req@openssh.com":
-			ok = true
 		}
 		req.Reply(ok, nil)
 	}

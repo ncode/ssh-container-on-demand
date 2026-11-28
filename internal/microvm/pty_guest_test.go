@@ -17,6 +17,7 @@ import (
 
 func checkTerminalDrain(t *testing.T, client *ssh.Client) {
 	t.Helper()
+	t.Run("pty-channel-requests", func(t *testing.T) { checkChannelRequests(t, client) })
 	checkPTYRequests(t, client)
 	checkSlowTerminalReader(t, client)
 	for _, scenario := range []string{"0", "23", "close-after-exit", "close-running", "resize"} {
@@ -187,8 +188,9 @@ func checkPTYRequests(t *testing.T, client *ssh.Client) {
 						t.Fatalf("first exec size %q: %v", out, err)
 					}
 				case "before-close":
-					if err := s.Setenv("LANG", "C"); err != nil {
-						t.Fatal("resized channel blocked:", err)
+					ok, err := s.SendRequest("env", true, ssh.Marshal(struct{ Name, Value string }{"LANG", "C"}))
+					if err != nil || ok {
+						t.Fatal("unexpected reply on resized channel", ok, err)
 					}
 					if err := s.Close(); err != nil {
 						t.Fatal(err)
@@ -306,4 +308,76 @@ func checkSlowTerminalReader(t *testing.T, client *ssh.Client) {
 			t.Fatal("descendant extended direct command lifetime")
 		}
 	})
+}
+
+func checkChannelRequests(t *testing.T, client *ssh.Client) {
+	newSession := func() *ssh.Session {
+		s, err := client.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	}
+	request := func(s *ssh.Session, modes string) bool {
+		payload := struct {
+			Term       string
+			W, H, X, Y uint32
+			Modes      string
+		}{"xterm", 80, 24, 0, 0, modes}
+		ok, err := s.SendRequest("pty-req", true, ssh.Marshal(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	custom := newSession()
+	if request(custom, string([]byte{ssh.ECHO, 0, 0})) {
+		t.Fatal("accepted a truncated mode")
+	}
+	modes := string([]byte{145, 0, 0, 0, 1, ssh.ECHO, 0, 0, 0, 0, ssh.OPOST, 0, 0, 0, 0, ssh.VERASE, 0, 0, 0, 8, 160, ssh.ECHO})
+	if !request(custom, modes) {
+		t.Fatal("rejected valid modes on retry")
+	}
+	other := newSession()
+	if !request(other, "") {
+		t.Fatal("rejected empty modes")
+	}
+	probe := "/bin/sshvm-pty-probe inspect"
+	if out, err := other.Output(probe); err != nil || !bytes.HasPrefix(out, []byte("echo=true opost=true ")) || !bytes.HasSuffix(out, []byte("\r\n")) {
+		t.Fatalf("sibling defaults: %q, %v", out, err)
+	}
+	if out, err := custom.Output(probe); err != nil || string(out) != "echo=false opost=false erase=8\n" {
+		t.Fatalf("initial exec modes: %q, %v", out, err)
+	}
+	shell := newSession()
+	if err := shell.RequestPty("xterm", 24, 80, ssh.TerminalModes{ssh.ECHO: 0, ssh.OPOST: 0, ssh.VERASE: 8}); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	shell.Stdout = &output
+	shell.Stdin = strings.NewReader(probe + "\nexit\n")
+	if err := shell.Shell(); err != nil {
+		t.Fatal(err)
+	}
+	if err := shell.Wait(); err != nil || !strings.Contains(output.String(), "echo=false opost=false erase=8\n") {
+		t.Fatalf("initial shell modes: %q, %v", output.String(), err)
+	}
+
+	env := newSession()
+	payload := ssh.Marshal(struct{ Name, Value string }{"SSHVM_REQUESTED", "unexpected"})
+	for _, reply := range []bool{true, false} {
+		for _, req := range []struct {
+			name string
+			data []byte
+		}{{"env", payload}, {"auth-agent-req@openssh.com", nil}} {
+			ok, err := env.SendRequest(req.name, reply, req.data)
+			if err != nil || ok {
+				t.Fatalf("unexpected %s acknowledgement: %t, %v", req.name, ok, err)
+			}
+		}
+	}
+	if out, err := env.Output(`test -z "${SSHVM_REQUESTED+x}${SSH_AUTH_SOCK+x}" && echo clean`); err != nil || string(out) != "clean\n" {
+		t.Fatalf("unsupported requests changed session: %q, %v", out, err)
+	}
 }

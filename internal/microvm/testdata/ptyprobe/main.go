@@ -29,6 +29,10 @@ func probe() error {
 		if err != nil {
 			return err
 		}
+		if os.Args[1] == "inspect" {
+			fmt.Printf("echo=%t opost=%t erase=%d\n", term.Lflag&unix.ECHO != 0, term.Oflag&unix.OPOST != 0, term.Cc[unix.VERASE])
+			return nil
+		}
 		if os.Args[1] == "cooked" {
 			term.Oflag = unix.OPOST | unix.ONLCR
 		} else {
