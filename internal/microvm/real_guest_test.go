@@ -97,6 +97,7 @@ func TestRealGuestSessions(t *testing.T) {
 		testArchiveLifetime(t, ctx, binary, kernel, fixture)
 	})
 
+	t.Run("ext4-links", func(t *testing.T) { testGuestExt4Links(t, ctx, binary, kernel, fixture) })
 	t.Run("ram-capacity", func(t *testing.T) {
 		testRAMCapacity(t, ctx, binary, kernel, fixture)
 	})

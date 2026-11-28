@@ -16,6 +16,7 @@ import (
 )
 
 const reservedDiskInodes = 32
+const maxExt4Links = 65000
 
 type rootDiskPlan struct {
 	inodes uint32
@@ -34,6 +35,7 @@ func planRootDisk(filename string, sizeMiB uint64) (rootDiskPlan, error) {
 	}
 	reader := tar.NewReader(image)
 	directories := map[string]uint64{".": 24}
+	aliases := make(map[string]uint32)
 	plan := rootDiskPlan{inodes: reservedDiskInodes + 8, blocks: 16}
 	round := func(n uint64) uint64 { return (n + blockSize - 1) / blockSize }
 	addName := func(name string) {
@@ -65,11 +67,21 @@ func planRootDisk(filename string, sizeMiB uint64) (rootDiskPlan, error) {
 		case tar.TypeReg, tar.TypeRegA, tar.TypeSymlink, tar.TypeLink:
 			addName(name)
 			if header.Typeflag == tar.TypeLink {
+				// Flattened aliases name the data-bearing entry, which can appear later.
+				target := path.Clean(header.Linkname)
+				aliases[target]++
+				if names := aliases[target] + 1; names > maxExt4Links {
+					return rootDiskPlan{}, fmt.Errorf("microvm.disk_size_mib %d: ext4 inode %q requires %d names (limit %d)", sizeMiB, target, names, maxExt4Links)
+				}
 				continue
 			}
 			plan.inodes++
 			if header.Typeflag == tar.TypeSymlink && len(header.Linkname) >= 60 {
-				plan.blocks += round(uint64(len(header.Linkname)) + 1)
+				bytes := uint64(len(header.Linkname)) + 1
+				if bytes > blockSize {
+					return rootDiskPlan{}, fmt.Errorf("microvm.disk_size_mib %d: ext4 symlink %q requires %d bytes (block limit %d)", sizeMiB, name, bytes, blockSize)
+				}
+				plan.blocks += round(bytes)
 			}
 			if header.Size > 0 {
 				dataBlocks := round(uint64(header.Size))
