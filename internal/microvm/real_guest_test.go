@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,10 +45,11 @@ func TestRealGuestSessions(t *testing.T) {
 	if err := CheckBackend(); err != nil {
 		t.Fatal(err)
 	}
-	kernel, err := KernelPath(kernel)
+	control, err := OpenKernel(kernel)
 	if err != nil {
 		t.Fatal(err)
 	}
+	control.Close()
 	if _, err := os.Stat(binary); err != nil {
 		t.Fatal(err)
 	}
@@ -92,6 +94,7 @@ func TestRealGuestSessions(t *testing.T) {
 			}
 		})
 	}
+	t.Run("kernel-generation", func(t *testing.T) { testKernelGeneration(t, ctx, binary, kernel, fixture) })
 	t.Run("cancel-identity-lock", func(t *testing.T) { testCancelIdentityLock(t, ctx, binary, kernel, fixture) })
 	t.Run("read-only-identity", func(t *testing.T) { testReadOnlyIdentity(t, ctx, binary, kernel, fixture) })
 	for _, interruption := range []string{"disconnect-capacity", "worker-loss"} {
@@ -874,5 +877,73 @@ func checkRealGuest(t *testing.T, client *ssh.Client) {
 	var exit *ssh.ExitError
 	if !errors.As(err, &exit) || exit.ExitStatus() != 23 || result != "clean" {
 		t.Fatalf("foreground and adopted process cleanup from a sibling channel: %q, %v", result, err)
+	}
+}
+
+func testKernelGeneration(t *testing.T, ctx context.Context, exe, kernel, image string) {
+	data, err := os.ReadFile(kernel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"current", "legacy"} {
+		if mode == "legacy" && runtime.GOARCH != "arm64" {
+			continue
+		}
+		t.Run(mode, func(t *testing.T) {
+			if mode == "legacy" {
+				// The legacy ARM64 Image header has a zero runtime image size.
+				binary.LittleEndian.PutUint64(data[8:16], 0x80000)
+				clear(data[16:32])
+			}
+			dir := t.TempDir()
+			path := filepath.Join(dir, "kernel")
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "legacy" && runtime.GOOS == "darwin" {
+				control, err := OpenKernel(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer control.Close()
+				if page, err := guestPageSize(control); err != nil || page != 65536 {
+					t.Fatalf("legacy kernel page size = %d, error = %v", page, err)
+				}
+				t.Skip("Apple’s native loader rejects this zero-image-size fixture after successful preflight")
+			}
+			svc, err := launchService(t, ctx, exe, path, image, t.TempDir(), 0, 768, 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			replacement := filepath.Join(dir, "replacement")
+			if err := os.WriteFile(replacement, []byte("invalid replacement"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(replacement, path); err != nil {
+				t.Fatal(err)
+			}
+			var clients []net.Conn
+			for range 2 {
+				conn, err := net.DialTimeout("tcp", svc.address, time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { conn.Close() })
+				clients = append(clients, conn)
+			}
+			for _, conn := range clients {
+				svc.authenticate(t, conn)
+			}
+			if _, err := startPackagedService(t, ctx, exe, path, "127.0.0.1:1/unavailable", 0); err == nil || !strings.Contains(err.Error(), "microvm.kernel.path") {
+				t.Fatalf("restarted with replaced kernel: %v", err)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			svc.connect(t)
+			if _, err := startPackagedService(t, ctx, exe, path, "127.0.0.1:1/unavailable", 0); err == nil || !strings.Contains(err.Error(), "microvm.kernel.path") {
+				t.Fatalf("restarted with missing kernel: %v", err)
+			}
+		})
 	}
 }

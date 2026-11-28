@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -131,41 +130,47 @@ func cachePath() (string, error) {
 	return dir, os.MkdirAll(dir, 0700)
 }
 
-// KernelPath validates the kernel format for the current host.
-func KernelPath(path string) (string, error) {
+// OpenKernel pins the validated kernel for the lifetime of this service generation.
+func OpenKernel(path string) (*os.File, error) {
 	format := "an uncompressed ARM64 Linux Image"
 	x86 := runtime.GOOS == "linux" && runtime.GOARCH == "amd64"
 	if x86 {
 		format = "an x86-64 Linux ELF kernel built with PVH support"
 	}
 	if path == "" {
-		return "", fmt.Errorf("set microvm.kernel.path to %s", format)
-	}
-	path, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
+		return nil, fmt.Errorf("set microvm.kernel.path to %s", format)
 	}
 	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return "", fmt.Errorf("microvm.kernel.path: %w", err)
+		return nil, fmt.Errorf("microvm.kernel.path: %w", err)
 	}
-	defer file.Close()
+	if err := validateKernel(file, x86); err != nil {
+		file.Close()
+		return nil, fmt.Errorf("microvm.kernel.path must be %s: %w", format, err)
+	}
+	return file, nil
+}
+
+func validateKernel(file *os.File, x86 bool) error {
 	info, err := file.Stat()
 	if err != nil {
-		return "", fmt.Errorf("microvm.kernel.path: %w", err)
+		return err
 	}
 	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("microvm.kernel.path must be %s", format)
+		return errors.New("expected a regular file")
 	}
 	if x86 {
-		if err := validatePVH(file, info.Size()); err != nil {
-			return "", fmt.Errorf("microvm.kernel.path must be %s: %w", format, err)
-		}
-		return path, nil
+		return validatePVH(file, info.Size())
 	}
 	var header [64]byte
-	if _, err := io.ReadFull(file, header[:]); err != nil || string(header[56:60]) != "ARM\x64" {
-		return "", fmt.Errorf("microvm.kernel.path must be %s", format)
+	if _, err := file.ReadAt(header[:], 0); err != nil {
+		return err
 	}
-	return path, nil
+	if string(header[56:60]) != "ARM\x64" {
+		return errors.New("invalid ARM64 Image magic")
+	}
+	if info.Size() == int64(len(header)) {
+		return errors.New("missing ARM64 Image payload")
+	}
+	return nil
 }

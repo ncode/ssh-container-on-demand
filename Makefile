@@ -36,4 +36,4 @@ test-vm:
 	@test "$(GOOS)" = darwin || test "$(GOOS)" = linux || { echo 'test-vm requires a supported macOS or Linux host' >&2; exit 1; }
 	@test -n "$(VM_KERNEL)" && test -n "$(VM_IMAGE)" || { echo 'set VM_KERNEL to a compatible guest kernel and VM_IMAGE to an Alpine image matching the host architecture' >&2; exit 1; }
 	$(MAKE) build
-	SSHVM_TEST_BINARY="$(abspath $(BINARY))" SSHVM_TEST_KERNEL="$(abspath $(VM_KERNEL))" SSHVM_TEST_IMAGE="$(VM_IMAGE)" go test -count=1 -v -run '^(TestRealGuestSessions|TestPackagedPVHPreflight)$$' ./internal/microvm
+	SSHVM_TEST_BINARY="$(abspath $(BINARY))" SSHVM_TEST_KERNEL="$(abspath $(VM_KERNEL))" SSHVM_TEST_IMAGE="$(VM_IMAGE)" go test -count=1 -v -run '^(TestRealGuestSessions|TestPackagedKernelPreflight)$$' ./internal/microvm

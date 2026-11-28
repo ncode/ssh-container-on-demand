@@ -49,11 +49,11 @@ func dialGuestSSH(ctx context.Context, dialer *net.Dialer, socket string) (net.C
 	return dialer.DialContext(ctx, "unix", socket)
 }
 
-func runWorkerVM(ctx context.Context, dir, kernel string, initrd *os.File, rootfs string, resources Resources, hostname string) error {
+func runWorkerVM(ctx context.Context, dir string, kernel, initrd *os.File, rootfs string, resources Resources, hostname string) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	cfg, err := workerConfiguration(dir, kernel, fmt.Sprintf("/dev/fd/%d", initrd.Fd()), rootfs, resources, hostname)
+	cfg, err := workerConfiguration(dir, fmt.Sprintf("/dev/fd/%d", kernel.Fd()), fmt.Sprintf("/dev/fd/%d", initrd.Fd()), rootfs, resources, hostname)
 	if err != nil {
 		return fmt.Errorf("configure Apple Virtualization VM: %w", err)
 	}

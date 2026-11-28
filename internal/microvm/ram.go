@@ -18,17 +18,12 @@ type ramRootPlan struct {
 	data, names, aliases, metadata uint64
 }
 
-func guestPageSize(kernel string) (uint64, error) {
+func guestPageSize(kernel *os.File) (uint64, error) {
 	if runtime.GOARCH == "amd64" {
 		return 4096, nil
 	}
-	f, err := os.Open(kernel)
-	if err != nil {
-		return 0, err
-	}
-	defer f.Close()
 	var hdr [64]byte
-	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+	if _, err := kernel.ReadAt(hdr[:], 0); err != nil {
 		return 0, err
 	}
 	if string(hdr[56:60]) != "ARM\x64" {

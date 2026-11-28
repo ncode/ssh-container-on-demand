@@ -104,10 +104,10 @@ func TestPVHLoadExtents(t *testing.T) {
 	}
 }
 
-func TestPackagedPVHPreflight(t *testing.T) {
+func TestPackagedKernelPreflight(t *testing.T) {
 	binary, kernel := os.Getenv("SSHVM_TEST_BINARY"), os.Getenv("SSHVM_TEST_KERNEL")
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" || binary == "" {
-		t.Skip("requires packaged Linux x86-64 service")
+	if binary == "" {
+		t.Skip("requires packaged service")
 	}
 	if kernel == "" {
 		t.Fatal("missing control kernel")
@@ -117,7 +117,14 @@ func TestPackagedPVHPreflight(t *testing.T) {
 	defer registry.Close()
 	dir := t.TempDir()
 	partial := filepath.Join(dir, "partial")
-	if err := os.WriteFile(partial, loadFixture(t, elf.Prog64{}, false, true), 0600); err != nil {
+	data := make([]byte, 64)
+	copy(data[56:], "ARM\x64")
+	want := "payload"
+	if runtime.GOARCH == "amd64" {
+		data = loadFixture(t, elf.Prog64{}, false, true)
+		want = "invalid PVH load extent"
+	}
+	if err := os.WriteFile(partial, data, 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, candidate := range []string{partial, kernel} {
@@ -132,7 +139,7 @@ func TestPackagedPVHPreflight(t *testing.T) {
 			t.Fatalf("unexpected listener startup: %v", err)
 		}
 		if candidate == partial {
-			if !strings.Contains(log, "microvm.kernel.path") || !strings.Contains(log, "invalid PVH load extent") || requests.Load() != 0 {
+			if !strings.Contains(log, "microvm.kernel.path") || !strings.Contains(log, want) || requests.Load() != 0 {
 				t.Fatalf("truncated kernel: requests=%d, %s", requests.Load(), log)
 			}
 		} else if requests.Load() == 0 {

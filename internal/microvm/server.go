@@ -44,15 +44,16 @@ const stateDirPrefix = "sshvm-"
 
 // Server starts a disposable Linux microVM for each accepted connection.
 type Server struct {
-	executable, image, kernel string
-	initrd                    *os.File
-	resources                 Resources
-	maxConnections            int
-	bootTimeout               time.Duration
+	executable, image string
+	kernel            *os.File
+	initrd            *os.File
+	resources         Resources
+	maxConnections    int
+	bootTimeout       time.Duration
 }
 
 // NewServer validates the shared root filesystem and resolves the worker executable before serving.
-func NewServer(image, kernel string, initrd *os.File, resources Resources, maxConnections int, bootTimeout time.Duration) (*Server, error) {
+func NewServer(image string, kernel, initrd *os.File, resources Resources, maxConnections int, bootTimeout time.Duration) (*Server, error) {
 	if image == "" {
 		return nil, errors.New("cached root filesystem path is empty")
 	}
@@ -171,11 +172,11 @@ func (s *Server) handle(parent context.Context, client net.Conn, start func(*exe
 	defer parentReader.Close()
 	defer parentWriter.Close()
 	// Isolate native VM resources and allow cancellation even during native startup.
-	vm := exec.CommandContext(ctx, s.executable, WorkerCommand, s.kernel, s.image,
+	vm := exec.CommandContext(ctx, s.executable, WorkerCommand, s.image,
 		strconv.FormatUint(s.resources.CPUs, 10), strconv.FormatUint(s.resources.MemoryMiB, 10), strconv.FormatUint(s.resources.DiskSizeMiB, 10),
 		strconv.FormatUint(uint64(s.resources.RootInodes), 10))
 	vm.Stdout, vm.Stderr = os.Stderr, os.Stderr
-	vm.ExtraFiles = []*os.File{parentReader, startup, s.initrd}
+	vm.ExtraFiles = []*os.File{parentReader, startup, s.initrd, s.kernel}
 	vm.Cancel = parentWriter.Close
 	vm.WaitDelay = 4 * time.Second
 	if err := start(vm); err != nil {

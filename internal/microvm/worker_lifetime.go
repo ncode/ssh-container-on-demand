@@ -20,8 +20,8 @@ import (
 const handoffLimit = 512
 
 // RunWorker owns a single VM until it stops or its serving process exits.
-func RunWorker(kernel, rootfs string, resources Resources) error {
-	for _, fd := range []int{3, 4, 5} {
+func RunWorker(rootfs string, resources Resources) error {
+	for _, fd := range []int{3, 4, 5, 6} {
 		syscall.CloseOnExec(fd)
 	}
 	parent := os.NewFile(3, "parent-lifetime")
@@ -30,9 +30,14 @@ func RunWorker(kernel, rootfs string, resources Resources) error {
 	defer report.Close()
 	initrd := os.NewFile(5, "initramfs")
 	defer initrd.Close()
+	kernel := os.NewFile(6, "kernel")
+	defer kernel.Close()
 	err := runOwnedWorker(parent, func(_ context.Context, state *workerState) error {
 		if info, err := initrd.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 			return errors.New("worker requires an inherited initramfs")
+		}
+		if info, err := kernel.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			return errors.New("worker requires an inherited kernel")
 		}
 		return sendWorkerState(report, state)
 	}, func(ctx context.Context, dir string) error {

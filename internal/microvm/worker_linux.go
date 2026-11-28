@@ -45,7 +45,7 @@ func dialGuestSSH(ctx context.Context, dialer *net.Dialer, socket string) (net.C
 	return dialCloudVSock(ctx, dialer, socket)
 }
 
-func runWorkerVM(ctx context.Context, dir, kernel string, initrd *os.File, rootfs string, resources Resources, hostname string) error {
+func runWorkerVM(ctx context.Context, dir string, kernel, initrd *os.File, rootfs string, resources Resources, hostname string) error {
 	if !hostnamePattern.MatchString(hostname) {
 		return errors.New("invalid guest hostname")
 	}
@@ -78,7 +78,7 @@ func runWorkerVM(ctx context.Context, dir, kernel string, initrd *os.File, rootf
 		cmdline += " sshvm.disk=ext4"
 	}
 	args := []string{
-		"--kernel", kernel, "--initramfs", "/proc/self/fd/4", "--cmdline", cmdline,
+		"--kernel", "/proc/self/fd/5", "--initramfs", "/proc/self/fd/4", "--cmdline", cmdline,
 		"--cpus", fmt.Sprintf("boot=%d", resources.CPUs),
 		"--memory", fmt.Sprintf("size=%dM", resources.MemoryMiB),
 		"--console", "file=" + filepath.Join(dir, "serial.log"),
@@ -87,7 +87,7 @@ func runWorkerVM(ctx context.Context, dir, kernel string, initrd *os.File, rootf
 		"--disk",
 	}
 	cmd := exec.CommandContext(ctx, "cloud-hypervisor", append(args, disks...)...)
-	cmd.ExtraFiles = []*os.File{root, initrd}
+	cmd.ExtraFiles = []*os.File{root, initrd, kernel}
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	// Linux ties the parent-death signal to the calling thread.
