@@ -92,12 +92,17 @@ func init() {
 			if err != nil {
 				return err
 			}
+			archive, err := os.OpenFile(rootfs, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+			if err != nil {
+				return fmt.Errorf("open cached root filesystem: %w", err)
+			}
+			defer archive.Close()
 			initrd, err := microvm.PrepareInitramfs(ctx, viper.GetString("microvm.ssh_public_key"), account)
 			if err != nil {
 				return err
 			}
 			defer initrd.Close()
-			server, err := microvm.NewServer(rootfs, kernel, initrd, resources, maxConnections, bootTimeout)
+			server, err := microvm.NewServer(archive, kernel, initrd, resources, maxConnections, bootTimeout)
 			if err != nil {
 				return err
 			}
@@ -114,28 +119,28 @@ func init() {
 	serve.Flags().DurationVar(&bootTimeout, "boot-timeout", 30*time.Second, "time to wait for guest SSH")
 	rootCmd.AddCommand(serve)
 	worker := &cobra.Command{
-		Use:               microvm.WorkerCommand + " ROOTFS CPUS MEMORY_MIB DISK_SIZE_MIB ROOT_INODES",
+		Use:               microvm.WorkerCommand + " CPUS MEMORY_MIB DISK_SIZE_MIB ROOT_INODES",
 		Hidden:            true,
-		Args:              cobra.ExactArgs(5),
+		Args:              cobra.ExactArgs(4),
 		PersistentPreRunE: func(_ *cobra.Command, _ []string) error { return nil }, // The parent owns configuration.
 		RunE: func(_ *cobra.Command, args []string) error {
-			cpus, err := strconv.ParseUint(args[1], 10, 64)
+			cpus, err := strconv.ParseUint(args[0], 10, 64)
 			if err != nil {
 				return fmt.Errorf("worker CPU count: %w", err)
 			}
-			memory, err := strconv.ParseUint(args[2], 10, 64)
+			memory, err := strconv.ParseUint(args[1], 10, 64)
 			if err != nil {
 				return fmt.Errorf("worker memory: %w", err)
 			}
-			disk, err := strconv.ParseUint(args[3], 10, 64)
+			disk, err := strconv.ParseUint(args[2], 10, 64)
 			if err != nil {
 				return fmt.Errorf("worker disk size: %w", err)
 			}
-			inodes, err := strconv.ParseUint(args[4], 10, 32)
+			inodes, err := strconv.ParseUint(args[3], 10, 32)
 			if err != nil {
 				return fmt.Errorf("worker root inodes: %w", err)
 			}
-			return microvm.RunWorker(args[0], microvm.Resources{CPUs: cpus, MemoryMiB: memory, DiskSizeMiB: disk, RootInodes: uint32(inodes)})
+			return microvm.RunWorker(microvm.Resources{CPUs: cpus, MemoryMiB: memory, DiskSizeMiB: disk, RootInodes: uint32(inodes)})
 		},
 	}
 	rootCmd.AddCommand(worker)

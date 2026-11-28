@@ -16,8 +16,8 @@ type Resources struct {
 	RootInodes                   uint32
 }
 
-func rootFSSize(path string) (uint64, error) {
-	info, err := os.Stat(path)
+func rootFSSize(f *os.File) (uint64, error) {
+	info, err := f.Stat()
 	if err != nil {
 		return 0, fmt.Errorf("cached root filesystem: %w", err)
 	}

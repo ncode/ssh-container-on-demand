@@ -43,7 +43,7 @@ func TestServeConfigDiagnostics(t *testing.T) {
 	}
 	t.Run("worker skips config", func(t *testing.T) {
 		command := exec.Command(os.Args[0], "-test.run=^TestServeCLIHelper$", "--",
-			"--config", invalid, "_microvm-worker", "rootfs", "invalid", "512", "0", "0")
+			"--config", invalid, "_microvm-worker", "invalid", "512", "0", "0")
 		command.Env = append(os.Environ(), "SSHVM_TEST_CLI=1")
 		output, err := command.CombinedOutput()
 		if err == nil || !strings.Contains(string(output), "worker CPU count") || strings.Contains(string(output), "yaml:") {

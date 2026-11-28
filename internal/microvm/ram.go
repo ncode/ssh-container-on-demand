@@ -32,12 +32,12 @@ func guestPageSize(kernel *os.File) (uint64, error) {
 	return [4]uint64{65536, 4096, 16384, 65536}[(binary.LittleEndian.Uint64(hdr[24:])>>1)&3], nil
 }
 
-func planRAMRoot(filename string, page uint64) (ramRootPlan, error) {
+func planRAMRoot(archive *os.File, page uint64) (ramRootPlan, error) {
 	var plan ramRootPlan
 	if page != 4096 && page != 16384 && page != 65536 {
 		return plan, errors.New("unsupported guest page size")
 	}
-	files, err := readFinalArchive(filename)
+	files, err := readFinalArchive(archive)
 	if err != nil {
 		return plan, err
 	}

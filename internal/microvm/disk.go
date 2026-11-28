@@ -22,8 +22,8 @@ type rootDiskPlan struct {
 	blocks uint64
 }
 
-func planRootDisk(filename string, sizeMiB uint64) (rootDiskPlan, error) {
-	files, err := readFinalArchive(filename)
+func planRootDisk(archive *os.File, sizeMiB uint64) (rootDiskPlan, error) {
+	files, err := readFinalArchive(archive)
 	if err != nil {
 		return rootDiskPlan{}, err
 	}

@@ -36,7 +36,7 @@ func TestPlanExt4WithManyFiles(t *testing.T) {
 	if err := out.Close(); err != nil {
 		t.Fatal(err)
 	}
-	plan, err := planRootDisk(filename, 160)
+	plan, err := planRootDisk(openTestArchive(t, filename), 160)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestRAMPlanAccountsForPagesAndAliases(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, page := range []uint64{4096, 16384, 65536} {
-		plan, err := planRAMRoot(file, page)
+		plan, err := planRAMRoot(openTestArchive(t, file), page)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -154,4 +154,14 @@ func TestRAMMountRoundsUpEnoughDataPages(t *testing.T) {
 	if err != nil || r.MemoryMiB/2*mib < p.data+32*mib {
 		t.Fatalf("tmpfs smaller than data reserve: %+v, %v", r, err)
 	}
+}
+
+func openTestArchive(t *testing.T, name string) *os.File {
+	t.Helper()
+	f, err := os.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f
 }

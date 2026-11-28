@@ -73,9 +73,9 @@ func TestFinalRootPaths(t *testing.T) {
 			if err = f.Close(); err != nil {
 				t.Fatal(err)
 			}
-			_, err = planRAMRoot(archive, 4096)
+			_, err = planRAMRoot(openTestArchive(t, archive), 4096)
 			check(err)
-			_, err = planRootDisk(archive, 512)
+			_, err = planRootDisk(openTestArchive(t, archive), 512)
 			check(err)
 		})
 	}

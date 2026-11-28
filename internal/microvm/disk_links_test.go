@@ -56,7 +56,7 @@ func TestExt4LinkGeometry(t *testing.T) {
 			if err := out.Close(); err != nil {
 				t.Fatal(err)
 			}
-			_, err = planRootDisk(filename, size)
+			_, err = planRootDisk(openTestArchive(t, filename), size)
 			need := len(target) + 1
 			if need <= block {
 				if err != nil {
@@ -99,7 +99,7 @@ func TestExt4NamesPerInode(t *testing.T) {
 		if err := f.Close(); err != nil {
 			t.Fatal(err)
 		}
-		_, err = planRootDisk(filename, 512)
+		_, err = planRootDisk(openTestArchive(t, filename), 512)
 		if names == 65000 && err != nil {
 			t.Fatal(err)
 		}

@@ -97,6 +97,42 @@ func TestRealGuestSessions(t *testing.T) {
 			}
 		})
 	}
+	t.Run("archive-generation", func(t *testing.T) {
+		for _, disk := range []uint64{0, 512} {
+			t.Run(fmt.Sprint(disk), func(t *testing.T) {
+				home := t.TempDir()
+				s, err := launchService(t, ctx, binary, kernel, fixture, home, disk, 768, 2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				paths, err := filepath.Glob(filepath.Join(fixtureHostCache(home), "rootfs-v3-*.tar"))
+				if err != nil || len(paths) != 1 {
+					t.Fatal("expected one cached root archive", err)
+				}
+				path := paths[0]
+				replacement := filepath.Join(filepath.Dir(path), "replacement")
+				if err := os.WriteFile(replacement, bytes.Repeat([]byte{'x'}, 512), 0400); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(replacement, path); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := launchService(t, ctx, binary, kernel, fixture, home, disk, 768, 1); err == nil || !strings.Contains(err.Error(), "tar") {
+					t.Fatalf("fresh service accepted replacement: %v", err)
+				}
+				a := s.connect(t)
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				b := s.connect(t)
+				for _, c := range []*ssh.Client{a, b} {
+					if out, err := realGuestCommand(c, "id -u"); err != nil || out != "1000" {
+						t.Fatalf("selected filesystem: %q, %v", out, err)
+					}
+				}
+			})
+		}
+	})
 	t.Run("kernel-generation", func(t *testing.T) { testKernelGeneration(t, ctx, binary, kernel, fixture) })
 	t.Run("cancel-identity-lock", func(t *testing.T) { testCancelIdentityLock(t, ctx, binary, kernel, fixture) })
 	t.Run("read-only-identity", func(t *testing.T) { testReadOnlyIdentity(t, ctx, binary, kernel, fixture) })

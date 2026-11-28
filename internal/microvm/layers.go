@@ -202,15 +202,10 @@ func validateSymlink(name string, h *tar.Header) error {
 }
 
 // Flattened archives can contain forward hard links, including in older caches.
-func readFinalArchive(filename string) (map[string]*imageEntry, error) {
-	f, err := os.Open(filename)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
+func readFinalArchive(f *os.File) (map[string]*imageEntry, error) {
 	files := make(map[string]*imageEntry)
 	budget := indexBudget{maxIndexEntries, maxIndexBytes}
-	reader := tar.NewReader(f)
+	reader := tar.NewReader(io.NewSectionReader(f, 0, maxRootFSBytes))
 	for {
 		h, err := reader.Next()
 		if err == io.EOF {

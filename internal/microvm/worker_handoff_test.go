@@ -115,8 +115,9 @@ func TestHandoffProcess(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer boot.Close()
-		server := Server{executable: os.Args[0], image: os.Getenv("SSHVM_HANDOFF_IMAGE"), initrd: boot, maxConnections: 1, bootTimeout: 8 * time.Second}
-		if server.image != "" {
+		server := Server{executable: os.Args[0], image: boot, initrd: boot, maxConnections: 1, bootTimeout: 8 * time.Second}
+		if path := os.Getenv("SSHVM_HANDOFF_IMAGE"); path != "" {
+			server.image = openTestArchive(t, path)
 			kernel, err := OpenKernel(os.Getenv("SSHVM_TEST_KERNEL"))
 			if err != nil {
 				t.Fatal(err)

@@ -49,7 +49,7 @@ func dialGuestSSH(ctx context.Context, dialer *net.Dialer, socket string) (net.C
 	return dialer.DialContext(ctx, "unix", socket)
 }
 
-func runWorkerVM(ctx context.Context, dir string, kernel, initrd *os.File, rootfs string, resources Resources, hostname string) error {
+func runWorkerVM(ctx context.Context, dir string, kernel, initrd, rootfs *os.File, resources Resources, hostname string) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -96,7 +96,7 @@ func runWorkerVM(ctx context.Context, dir string, kernel, initrd *os.File, rootf
 	}
 }
 
-func workerConfiguration(dir, kernel, initrd, rootfs string, resources Resources, hostname string) (*vz.VirtualMachineConfiguration, error) {
+func workerConfiguration(dir, kernel, initrd string, rootfs *os.File, resources Resources, hostname string) (*vz.VirtualMachineConfiguration, error) {
 	size, err := rootFSSize(rootfs)
 	if err != nil {
 		return nil, err
@@ -135,7 +135,7 @@ func workerConfiguration(dir, kernel, initrd, rootfs string, resources Resources
 	}
 	cfg.SetPlatformVirtualMachineConfiguration(platform)
 
-	disk, err := diskDevice(rootfs, true)
+	disk, err := diskDevice(fmt.Sprintf("/dev/fd/%d", rootfs.Fd()), true)
 	if err != nil {
 		return nil, err
 	}
