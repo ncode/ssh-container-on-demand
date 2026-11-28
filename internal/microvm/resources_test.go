@@ -87,3 +87,66 @@ func TestResolveResources(t *testing.T) {
 		})
 	}
 }
+
+func TestRAMPlanAccountsForPagesAndAliases(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "root.tar")
+	f, err := os.Create(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := tar.NewWriter(f)
+	for _, h := range []tar.Header{{Name: "nested/data", Size: 1}, {Name: "alias", Linkname: "nested/data", Typeflag: tar.TypeLink}, {Name: "nested/empty"}} {
+		if err := w.WriteHeader(&h); err != nil {
+			t.Fatal(err)
+		}
+		if h.Size != 0 {
+			_, err = w.Write([]byte{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, page := range []uint64{4096, 16384, 65536} {
+		plan, err := planRAMRoot(file, page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plan.data != page || plan.names != 5 || plan.aliases != 1 {
+			t.Fatalf("page %d: plan %+v", page, plan)
+		}
+	}
+}
+
+func TestRAMAdmission(t *testing.T) {
+	plan := ramRootPlan{names: 65536, data: 256 * mib}
+	auto, err := plan.resolve(Resources{CPUs: 1}, 65*mib)
+	if err != nil || auto.MemoryMiB <= 512 || auto.RootInodes < 65536+1024 {
+		t.Fatalf("automatic: %+v, %v", auto, err)
+	}
+	more, err := plan.resolve(Resources{CPUs: 1, MemoryMiB: auto.MemoryMiB + 100}, 65*mib)
+	if err != nil || more.MemoryMiB != auto.MemoryMiB+100 || more.RootInodes <= auto.RootInodes {
+		t.Fatalf("explicit: %+v, %v", more, err)
+	}
+	for _, p := range []ramRootPlan{{data: math.MaxUint64}, {names: math.MaxUint64}, {metadata: math.MaxUint64}} {
+		if _, err := p.resolve(Resources{CPUs: 1}, 1); err == nil {
+			t.Fatal("accepted overflow")
+		}
+	}
+	if _, err := plan.resolve(Resources{CPUs: 1}, math.MaxUint64); err == nil {
+		t.Fatal("accepted excessive archive size")
+	}
+}
+
+func TestRAMMountRoundsUpEnoughDataPages(t *testing.T) {
+	p := ramRootPlan{data: 320*mib + 4096}
+	r, err := p.resolve(Resources{CPUs: 1}, mib)
+	if err != nil || r.MemoryMiB/2*mib < p.data+32*mib {
+		t.Fatalf("tmpfs smaller than data reserve: %+v, %v", r, err)
+	}
+}

@@ -5,6 +5,8 @@ package microvm
 import (
 	"archive/tar"
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -76,7 +78,7 @@ func TestVersionedRootFSCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy := filepath.Join(cache, "rootfs-"+digest.Hex+".tar")
+	legacy := filepath.Join(cache, "rootfs-v2-"+digest.Algorithm+"-"+digest.Hex+".tar")
 	old := bytes.Repeat([]byte{'x'}, 512)
 	if err := os.WriteFile(legacy, old, 0400); err != nil {
 		t.Fatal(err)
@@ -84,7 +86,7 @@ func TestVersionedRootFSCache(t *testing.T) {
 	var workers sync.WaitGroup
 	for range 4 {
 		workers.Go(func() {
-			path, err := prepareCachedRootFS(cache, empty.Image, digest)
+			path, err := prepareCachedRootFS(t.Context(), cache, empty.Image, digest)
 			if err != nil || path == legacy {
 				t.Errorf("prepared cache = %q, %v", path, err)
 				return
@@ -127,7 +129,7 @@ func TestFailedExportDoesNotPublishCacheEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	cache := t.TempDir()
-	if _, err := prepareCachedRootFS(cache, img, digest); err == nil {
+	if _, err := prepareCachedRootFS(t.Context(), cache, img, digest); err == nil {
 		t.Fatal("unresolved link was accepted")
 	}
 	if entries, err := os.ReadDir(cache); err != nil || len(entries) != 0 {
@@ -135,31 +137,32 @@ func TestFailedExportDoesNotPublishCacheEntry(t *testing.T) {
 	}
 }
 
-func TestExportRootFSPreservesHardLinksAcrossWhiteouts(t *testing.T) {
-	layer := func(entries ...tar.Header) v1.Layer {
-		t.Helper()
-		var data bytes.Buffer
-		writer := tar.NewWriter(&data)
-		for i := range entries {
-			header := &entries[i]
-			if err := writer.WriteHeader(header); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := io.WriteString(writer, strings.Repeat(fmt.Sprintf("%c", 'a'+header.Uid%26), int(header.Size))); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := writer.Close(); err != nil {
+func testLayer(t *testing.T, entries ...tar.Header) v1.Layer {
+	t.Helper()
+	var data bytes.Buffer
+	writer := tar.NewWriter(&data)
+	for i := range entries {
+		header := &entries[i]
+		if err := writer.WriteHeader(header); err != nil {
 			t.Fatal(err)
 		}
-		result, err := tarball.LayerFromReader(&data)
-		if err != nil {
+		if _, err := io.WriteString(writer, strings.Repeat(fmt.Sprintf("%c", 'a'+header.Uid%26), int(header.Size))); err != nil {
 			t.Fatal(err)
 		}
-		return result
 	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	result, err := tarball.LayerFromReader(&data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func TestExportRootFSPreservesHardLinksAcrossWhiteouts(t *testing.T) {
 	img, err := mutate.AppendLayers(empty.Image,
-		layer(
+		testLayer(t,
 			tar.Header{Name: "saved-a", Typeflag: tar.TypeLink, Linkname: "original"},
 			tar.Header{Name: "saved-b", Typeflag: tar.TypeLink, Linkname: "saved-a"},
 			tar.Header{Name: "original", Mode: 0640, Uid: 1, Gid: 42, Size: 2},
@@ -167,7 +170,7 @@ func TestExportRootFSPreservesHardLinksAcrossWhiteouts(t *testing.T) {
 			tar.Header{Name: "saved-copy", Typeflag: tar.TypeLink, Linkname: "replaced"},
 			tar.Header{Name: "opaque/old", Mode: 0640},
 		),
-		layer(
+		testLayer(t,
 			tar.Header{Name: ".wh.original", Mode: 0644},
 			tar.Header{Name: "replaced", Mode: 0644, Uid: 3, Size: 1},
 			tar.Header{Name: ".wh.replaced", Mode: 0644},
@@ -281,6 +284,9 @@ func TestExportRootFSFlattensLayers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if header.Name == "bin" && header.Typeflag == tar.TypeDir {
+			continue
+		}
 		if header.Name == "bin/sh" && header.Typeflag == tar.TypeSymlink && header.Linkname == "/bin/busybox" {
 			sawShell = true
 			continue
@@ -296,5 +302,115 @@ func TestExportRootFSFlattensLayers(t *testing.T) {
 	}
 	if !sawShell {
 		t.Fatal("absolute /bin/sh symlink was lost")
+	}
+}
+
+func TestLayerReplacementAndDirectories(t *testing.T) {
+	base := testLayer(t, tar.Header{Name: "work/only"}, tar.Header{Name: "opaque/old"}, tar.Header{Name: "tool", Size: 1}, tar.Header{Name: "alias", Typeflag: tar.TypeLink, Linkname: "tool"}, tar.Header{Name: "removed/file"})
+	for _, link := range []string{"alias", "../outside"} {
+		upper := testLayer(t, tar.Header{Name: "work/.wh.only"}, tar.Header{Name: "opaque/.wh..wh..opq"}, tar.Header{Name: "opaque/new"}, tar.Header{Name: "tool", Typeflag: tar.TypeSymlink, Linkname: link}, tar.Header{Name: "removed", Size: 1}, tar.Header{Name: "explicit/child"}, tar.Header{Name: "explicit", Typeflag: tar.TypeDir, Mode: 0700, Uid: 7})
+		img, err := mutate.AppendLayers(empty.Image, base, upper)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dest := filepath.Join(t.TempDir(), "flat")
+		err = exportRootFS(img, dest)
+		if link != "alias" {
+			if err == nil || !strings.Contains(err.Error(), "layer 2") || !strings.Contains(err.Error(), "tool") {
+				t.Errorf("rejected replacement: %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		entries := map[string]tar.Header{}
+		r := tar.NewReader(f)
+		for {
+			h, err := r.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries[h.Name] = *h
+		}
+		if entries["work"].Typeflag != tar.TypeDir || entries["work"].Mode != 0755 || entries["tool"].Linkname != "alias" || entries["alias"].Size != 1 || entries["opaque/new"].Typeflag != tar.TypeReg || entries["explicit"].Uid != 7 || entries["explicit"].Mode != 0700 {
+			t.Error("incorrect final root directory or link metadata")
+		}
+		for _, gone := range []string{"work/only", "opaque/old", "removed/file"} {
+			if _, ok := entries[gone]; ok {
+				t.Errorf("surviving removed entry %s", gone)
+			}
+		}
+	}
+}
+
+func TestImageIndexBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		entries int
+		bytes   int64
+		layers  []v1.Layer
+		fail    bool
+	}{
+		{"at entry limit", 3, 1 << 20, []v1.Layer{testLayer(t, tar.Header{Name: "a/b/c"})}, false},
+		{"implicit exceeds entries", 2, 1 << 20, []v1.Layer{testLayer(t, tar.Header{Name: "a/b/c"})}, true},
+		{"upper overlaps aliases", 2, 1 << 20, []v1.Layer{testLayer(t, tar.Header{Name: "a"}, tar.Header{Name: "b", Typeflag: tar.TypeLink, Linkname: "a"}), testLayer(t, tar.Header{Name: ".wh.a"})}, true},
+		{"released between layers", 2, 1 << 20, []v1.Layer{testLayer(t, tar.Header{Name: "a"}), testLayer(t, tar.Header{Name: ".wh.a"}), testLayer(t, tar.Header{Name: "b"}, tar.Header{Name: "c"})}, false},
+		{"large metadata", 8, 2048, []v1.Layer{testLayer(t, tar.Header{Name: "a", PAXRecords: map[string]string{"EXAMPLE.note": strings.Repeat("x", 2048)}})}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := make(map[string]*imageEntry)
+			var err error
+			for i, l := range tc.layers {
+				err = mergeImageLayer(l, i, files, indexBudget{tc.entries, tc.bytes})
+				if err != nil {
+					break
+				}
+			}
+			if tc.fail && (err == nil || !strings.Contains(err.Error(), "metadata")) || !tc.fail && err != nil {
+				t.Fatalf("budget result: %v", err)
+			}
+		})
+	}
+}
+
+func TestCancelledExportIsNotPublished(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	layer := observedLayer{testLayer(t, tar.Header{Name: "file", Size: 1}), cancel}
+	img, err := mutate.AppendLayers(empty.Image, layer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := img.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := t.TempDir()
+	_, err = prepareCachedRootFS(ctx, cache, img, digest)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled export: %v", err)
+	}
+	files, err := os.ReadDir(cache)
+	if err != nil || len(files) != 0 {
+		t.Fatalf("cancelled export cache: %v %v", files, err)
+	}
+}
+
+func TestRejectEntryBeneathNonDirectory(t *testing.T) {
+	img, err := mutate.AppendLayers(empty.Image, testLayer(t, tar.Header{Name: "parent", Typeflag: tar.TypeSymlink, Linkname: "elsewhere"}), testLayer(t, tar.Header{Name: "parent/child"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exportRootFS(img, filepath.Join(t.TempDir(), "flat")); err == nil || !strings.Contains(err.Error(), "parent") {
+		t.Fatalf("inconsistent final tree: %v", err)
 	}
 }

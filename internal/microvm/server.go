@@ -42,14 +42,15 @@ const stateDirPrefix = "sshvm-"
 
 // Server starts a disposable Linux microVM for each accepted connection.
 type Server struct {
-	executable, image, kernel, initrd string
-	resources                         Resources
-	maxConnections                    int
-	bootTimeout                       time.Duration
+	executable, image, kernel string
+	initrd                    *os.File
+	resources                 Resources
+	maxConnections            int
+	bootTimeout               time.Duration
 }
 
 // NewServer validates the shared root filesystem and resolves the worker executable before serving.
-func NewServer(image, kernel, initrd string, resources Resources, maxConnections int, bootTimeout time.Duration) (*Server, error) {
+func NewServer(image, kernel string, initrd *os.File, resources Resources, maxConnections int, bootTimeout time.Duration) (*Server, error) {
 	if image == "" {
 		return nil, errors.New("cached root filesystem path is empty")
 	}
@@ -67,11 +68,24 @@ func NewServer(image, kernel, initrd string, resources Resources, maxConnections
 	if err != nil {
 		return nil, err
 	}
-	resources, err = resources.resolve(size)
-	if err != nil {
-		return nil, err
-	}
-	if resources.DiskSizeMiB != 0 {
+	if resources.DiskSizeMiB == 0 {
+		page, err := guestPageSize(kernel)
+		if err != nil {
+			return nil, err
+		}
+		plan, err := planRAMRoot(image, page)
+		if err != nil {
+			return nil, err
+		}
+		resources, err = plan.resolve(resources, size)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		resources, err = resources.resolve(size)
+		if err != nil {
+			return nil, err
+		}
 		plan, err := planRootDisk(image, resources.DiskSizeMiB)
 		if err != nil {
 			return nil, fmt.Errorf("plan writable root disk: %w", err)
@@ -79,7 +93,7 @@ func NewServer(image, kernel, initrd string, resources Resources, maxConnections
 		if err := plan.validate(resources.DiskSizeMiB); err != nil {
 			return nil, err
 		}
-		resources.DiskInodes = plan.inodes
+		resources.RootInodes = plan.inodes
 	}
 	executable, err := os.Executable()
 	if err != nil {
@@ -167,11 +181,11 @@ func (s *Server) handle(parent context.Context, client net.Conn) error {
 	defer parentWriter.Close()
 	// Isolate native VM resources and allow cancellation even during native startup.
 	hostname := vmHostname(strings.TrimPrefix(filepath.Base(dir), stateDirPrefix))
-	vm := exec.CommandContext(ctx, s.executable, WorkerCommand, dir, s.kernel, s.initrd, s.image,
+	vm := exec.CommandContext(ctx, s.executable, WorkerCommand, dir, s.kernel, s.image,
 		strconv.FormatUint(s.resources.CPUs, 10), strconv.FormatUint(s.resources.MemoryMiB, 10), strconv.FormatUint(s.resources.DiskSizeMiB, 10), hostname,
-		strconv.FormatUint(uint64(s.resources.DiskInodes), 10))
+		strconv.FormatUint(uint64(s.resources.RootInodes), 10))
 	vm.Stdout, vm.Stderr = os.Stderr, os.Stderr
-	vm.ExtraFiles = []*os.File{parentReader, state}
+	vm.ExtraFiles = []*os.File{parentReader, state, s.initrd}
 	vm.Cancel = parentWriter.Close
 	vm.WaitDelay = 4 * time.Second
 	if err := vm.Start(); err != nil {

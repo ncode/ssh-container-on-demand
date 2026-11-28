@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"runtime"
 
@@ -48,11 +49,11 @@ func dialGuestSSH(ctx context.Context, dialer *net.Dialer, socket string) (net.C
 	return dialer.DialContext(ctx, "unix", socket)
 }
 
-func runWorkerVM(ctx context.Context, dir, kernel, initrd, rootfs string, resources Resources, hostname string) error {
+func runWorkerVM(ctx context.Context, dir, kernel string, initrd *os.File, rootfs string, resources Resources, hostname string) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	cfg, err := workerConfiguration(dir, kernel, initrd, rootfs, resources, hostname)
+	cfg, err := workerConfiguration(dir, kernel, fmt.Sprintf("/dev/fd/%d", initrd.Fd()), rootfs, resources, hostname)
 	if err != nil {
 		return fmt.Errorf("configure Apple Virtualization VM: %w", err)
 	}
@@ -108,6 +109,11 @@ func workerConfiguration(dir, kernel, initrd, rootfs string, resources Resources
 		return nil, errors.New("invalid guest hostname")
 	}
 	cmdline := "console=hvc0 rdinit=/init panic=1 sshvm.hostname=" + hostname
+	tmpfs, err := resources.tmpfsCommandLine()
+	if err != nil {
+		return nil, err
+	}
+	cmdline += tmpfs
 	if resources.DiskSizeMiB != 0 {
 		cmdline += " sshvm.disk=ext4"
 	}
@@ -136,7 +142,7 @@ func workerConfiguration(dir, kernel, initrd, rootfs string, resources Resources
 	disks := []vz.StorageDeviceConfiguration{disk}
 	if resources.DiskSizeMiB != 0 {
 		scratch := filepath.Join(dir, "rootfs.ext4")
-		if err := createRootDisk(scratch, int64(resources.DiskSizeMiB)*mib, resources.DiskInodes); err != nil {
+		if err := createRootDisk(scratch, int64(resources.DiskSizeMiB)*mib, resources.RootInodes); err != nil {
 			return nil, err
 		}
 		writable, err := diskDevice(scratch, false)

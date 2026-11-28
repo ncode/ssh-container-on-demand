@@ -68,12 +68,8 @@ func handleSessionChannel(srv *server.Server, conn *ssh.ServerConn, channel ssh.
 	server.DefaultSessionHandler(srv, conn, channel, sessionContext{Context: parent, lifetime: lifetime})
 }
 
-func serveSession(session server.Session, account guestconfig.Account) {
-	args := []string{"-l"}
-	if command := session.RawCommand(); command != "" {
-		args = []string{"-c", command}
-	}
-	cmd := exec.Command("/bin/sh", args...)
+func guestShell(ctx context.Context, account guestconfig.Account, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "/bin/sh", args...)
 	cmd.Dir = account.Home()
 	cmd.Env = []string{"HOME=" + cmd.Dir, "USER=" + account.Username, "LOGNAME=" + account.Username, "PATH=/usr/local/bin:/usr/bin:/bin"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -82,6 +78,15 @@ func serveSession(session server.Session, account guestconfig.Account) {
 		Setsid:     true,
 	}
 	cmd.WaitDelay = time.Second
+	return cmd
+}
+
+func serveSession(session server.Session, account guestconfig.Account) {
+	args := []string{"-l"}
+	if command := session.RawCommand(); command != "" {
+		args = []string{"-c", command}
+	}
+	cmd := guestShell(context.Background(), account, args...)
 	term, windows, hasPTY := session.Pty()
 	var err error
 	if hasPTY {
@@ -204,7 +209,12 @@ func waitSession(ctx context.Context, cmd *exec.Cmd, terminal *os.File) error {
 	if !stop() {
 		<-stopped
 	}
-	return errors.Join(err, cmd.Wait())
+	waitErr := cmd.Wait()
+	if waitErr == exec.ErrWaitDelay && cmd.ProcessState.Success() {
+		// A descendant holding an output pipe cannot change the direct child's status.
+		waitErr = nil
+	}
+	return errors.Join(err, waitErr)
 }
 
 func windowSize(window server.Window) *unix.Winsize {

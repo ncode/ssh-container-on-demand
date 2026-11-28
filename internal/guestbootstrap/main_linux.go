@@ -16,6 +16,7 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -172,7 +174,7 @@ func prepareGuest(account guestconfig.Account, serial *os.File) error {
 	if err := os.Mkdir(guestRoot, 0755); err != nil {
 		return err
 	}
-	if err := mountGuestRoot(slices.Contains(args, "sshvm.disk=ext4")); err != nil {
+	if err := mountGuestRoot(args); err != nil {
 		return fmt.Errorf("mount writable guest root: %w", err)
 	}
 	if err := os.Chown(guestRoot, int(account.UID), int(account.UID)); err != nil {
@@ -204,10 +206,6 @@ func prepareGuest(account guestconfig.Account, serial *os.File) error {
 	}
 	if err := os.Chmod(guestRoot, 0755); err != nil {
 		return err
-	}
-	info, err := os.Lstat(filepath.Join(guestRoot, "bin/sh"))
-	if err != nil || (info.Mode()&os.ModeSymlink == 0 && (!info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0)) {
-		return errors.New("OCI image has no usable /bin/sh")
 	}
 	dev, err := guestMountpoint("dev")
 	if err != nil {
@@ -254,12 +252,23 @@ func prepareGuest(account guestconfig.Account, serial *os.File) error {
 			return fmt.Errorf("mount guest /%s: %w", fs.name, err)
 		}
 	}
-	return provisionGuestAccount(guestRoot, account)
+	if err := provisionGuestAccount(guestRoot, account); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	probe := guestShell(ctx, account, "-c", ":")
+	// Ending the probe's PID namespace also reaps any descendants of the image shell.
+	probe.SysProcAttr.Cloneflags = unix.CLONE_NEWPID
+	if err := probe.Run(); err != nil {
+		return fmt.Errorf("OCI image has no usable /bin/sh for login account: %w", errors.Join(err, ctx.Err()))
+	}
+	return nil
 }
 
-func mountGuestRoot(diskBacked bool) error {
+func mountGuestRoot(args []string) error {
 	flags := uintptr(unix.MS_NOSUID | unix.MS_NODEV)
-	if diskBacked {
+	if slices.Contains(args, "sshvm.disk=ext4") {
 		disk, err := openGuestDisk("/dev/vdb")
 		if err != nil {
 			return err
@@ -267,7 +276,30 @@ func mountGuestRoot(diskBacked bool) error {
 		disk.Close()
 		return unix.Mount("/dev/vdb", guestRoot, "ext4", flags, "")
 	}
-	return unix.Mount("tmpfs", guestRoot, "tmpfs", flags, "mode=0755")
+	value := func(key string) (uint64, error) {
+		for _, arg := range args {
+			if raw, ok := strings.CutPrefix(arg, key+"="); ok {
+				n, err := strconv.ParseUint(raw, 10, 48)
+				if err == nil && n > 0 {
+					return n, nil
+				}
+				break
+			}
+		}
+		return 0, fmt.Errorf("invalid %s", key)
+	}
+	size, err := value("sshvm.tmpfs_mib")
+	if err != nil {
+		return err
+	}
+	inodes, err := value("sshvm.tmpfs_inodes")
+	if err != nil {
+		return err
+	}
+	if size > 1<<40 || inodes > 1<<32-1 {
+		return errors.New("invalid tmpfs capacity")
+	}
+	return unix.Mount("tmpfs", guestRoot, "tmpfs", flags, fmt.Sprintf("mode=0755,size=%dm,nr_inodes=%d", size, inodes))
 }
 
 func openGuestDisk(path string) (*os.File, error) {

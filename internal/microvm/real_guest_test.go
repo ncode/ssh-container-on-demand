@@ -6,19 +6,25 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -44,104 +50,509 @@ func TestRealGuestSessions(t *testing.T) {
 	if _, err := os.Stat(binary); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	scratch := t.TempDir()
-	root := realGuestImage(t, ctx, image, scratch)
-	host, err := stableHostKey(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	hostSigner, err := ssh.ParsePrivateKey(host)
-	if err != nil {
-		t.Fatal(err)
-	}
-	key, err := stableHostKey(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	userSigner, err := ssh.ParsePrivateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bootstrap, err := initAssets.ReadFile("assets/guest-bootstrap")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var archive bytes.Buffer
-	appendCPIO(&archive, "init", 0100755, bootstrap)
-	appendCPIO(&archive, "authorized_key", 0100400, ssh.MarshalAuthorizedKey(userSigner.PublicKey()))
-	appendCPIO(&archive, "host_key", 0100400, host)
-	appendCPIO(&archive, "guest_account", 0100400, []byte(`{"username":"shell","uid":1000}`))
-	appendCPIO(&archive, "TRAILER!!!", 0, nil)
-	initrd := filepath.Join(scratch, "initramfs.cpio")
-	if err := os.WriteFile(initrd, archive.Bytes(), 0600); err != nil {
-		t.Fatal(err)
-	}
-	sshConfig := &ssh.ClientConfig{
-		User: "shell", Auth: []ssh.AuthMethod{ssh.PublicKeys(userSigner)},
-		HostKeyCallback: ssh.FixedHostKey(hostSigner.PublicKey()),
-	}
+	fixture := realGuestImage(t, ctx, image, scratch)
+	incomplete := buildIncompletePackage(t, ctx, scratch)
+	t.Run("missing-bootstrap", func(t *testing.T) {
+		_, err := startPackagedService(t, ctx, incomplete, kernel, fixture, 0)
+		if err == nil || !strings.Contains(err.Error(), "guest bootstrap is not embedded") {
+			t.Fatalf("incomplete release: %v", err)
+		}
+	})
 	for _, mode := range []struct {
 		name string
 		disk uint64
 	}{{"ext4", 1024}, {"ram", 0}} {
 		t.Run(mode.name, func(t *testing.T) {
-			vm, err := NewServer(root, kernel, initrd, Resources{CPUs: 1, MemoryMiB: 512, DiskSizeMiB: mode.disk}, 1, 20*time.Second)
+			svc, err := launchService(t, ctx, binary, kernel, fixture, t.TempDir(), mode.disk, 768, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
-			vm.executable = binary
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			serverCtx, stop := context.WithCancel(ctx)
-			done := make(chan error, 1)
-			var state string
-			t.Cleanup(func() {
-				stop()
-				select {
-				case err := <-done:
-					if err != nil {
-						t.Error(err)
-					}
-				case <-time.After(5 * time.Second):
-					t.Error("guest teardown timed out")
+			client := svc.connect(t)
+			checkRealGuest(t, client)
+			if mode.disk == 0 {
+				space, err := realGuestCommand(client, "stat -f -c '%S %b' .")
+				var block, count uint64
+				_, parseErr := fmt.Sscan(space, &block, &count)
+				if err != nil || parseErr != nil || block*count != 384*mib {
+					t.Fatalf("explicit RAM mount: %s, %v", space, err)
 				}
-				if state != "" {
-					if _, err := os.Stat(state); !os.IsNotExist(err) {
-						t.Errorf("guest state survived teardown: %v", err)
+			}
+		})
+	}
+	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
+		t.Run("ordinary-ELF", func(t *testing.T) {
+			_, err := startPackagedService(t, ctx, binary, binary, "127.0.0.1:1/unavailable", 0)
+			if err == nil || !strings.Contains(err.Error(), "microvm.kernel.path") || !strings.Contains(err.Error(), "PVH") {
+				t.Fatalf("kernel preflight: %v", err)
+			}
+		})
+	}
+	t.Run("archive-lifetime", func(t *testing.T) {
+		testArchiveLifetime(t, ctx, binary, kernel, fixture)
+	})
+
+	t.Run("ram-capacity", func(t *testing.T) {
+		testRAMCapacity(t, ctx, binary, kernel, fixture)
+	})
+
+	t.Run("shell-readiness", func(t *testing.T) {
+		ref, err := name.ParseReference(fixture)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base, err := remote.Image(ref, remote.WithContext(ctx))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name, target, script string
+			mode                 int64
+			valid                bool
+		}{
+			{"relative", "busybox", "", 0777, true}, {"absolute", "/bin/busybox", "", 0777, true},
+			{"dangling", "absent", "", 0777, false}, {"cycle", "sh", "", 0777, false},
+			{"missing-interpreter", "", "#!/missing-interpreter\n", 0755, false},
+			{"denied", "", "#!/bin/busybox sh\nexit 0\n", 0700, false},
+			{"stalled", "", "#!/bin/busybox sh\nexec sleep 15\n", 0755, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var raw bytes.Buffer
+				w := tar.NewWriter(&raw)
+				h := tar.Header{Name: "bin/sh", Mode: tc.mode, Size: int64(len(tc.script))}
+				if tc.target != "" {
+					h.Typeflag = tar.TypeSymlink
+					h.Linkname = tc.target
+				}
+				if err := w.WriteHeader(&h); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := io.WriteString(w, tc.script); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+				l, err := tarball.LayerFromReader(&raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				img, err := mutate.AppendLayers(base, l)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reference := publishGuestImage(t, ctx, img)
+				disks := []uint64{0}
+				if tc.name == "dangling" {
+					disks = append(disks, 512)
+				}
+				for _, disk := range disks {
+					svc, err := startPackagedService(t, ctx, binary, kernel, reference, disk)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc.valid {
+						svc.connect(t)
+						continue
+					}
+					for attempt := 1; attempt <= 2; attempt++ {
+						conn, err := net.DialTimeout("tcp", svc.address, time.Second)
+						if err != nil {
+							t.Fatal(err)
+						}
+						conn.SetDeadline(time.Now().Add(12 * time.Second))
+						transport, _, _, err := ssh.NewClientConn(conn, svc.address, svc.sshConfig)
+						conn.Close()
+						if err == nil {
+							transport.Close()
+							t.Fatal("unusable shell authenticated")
+						}
+						deadline := time.Now().Add(time.Second)
+						for {
+							b, _ := os.ReadFile(svc.logPath)
+							if strings.Count(string(b), "OCI image has no usable /bin/sh") >= attempt {
+								break
+							}
+							if time.Now().After(deadline) {
+								t.Fatalf("missing shell failure: %s", b)
+							}
+							time.Sleep(20 * time.Millisecond)
+						}
 					}
 				}
 			})
-			go func() { done <- vm.Serve(serverCtx, listener) }()
-			conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
-			if err != nil {
+		}
+	})
+}
+
+func testArchiveLifetime(t *testing.T, ctx context.Context, binary, kernel, image string) {
+	home := t.TempDir()
+	start := func(t *testing.T, disk uint64, slots int) *packagedService {
+		t.Helper()
+		s, err := launchService(t, ctx, binary, kernel, image, home, disk, 0, slots)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	survivor := start(t, 0, 2)
+	// Admit both workers before either SSH handshake waits for boot.
+	socket := func(t *testing.T, s *packagedService) net.Conn {
+		c, err := net.DialTimeout("tcp", s.address, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	first, second := socket(t, survivor), socket(t, survivor)
+	active := survivor.authenticate(t, first)
+	peer := survivor.authenticate(t, second)
+	peer.Close()
+	for _, phase := range []string{"idle", "boot", "relay"} {
+		t.Run(phase, func(t *testing.T) {
+			s := start(t, 512, 1)
+			s.sshConfig.HostKeyCallback = survivor.sshConfig.HostKeyCallback
+			var state string
+			switch phase {
+			case "boot":
+				socket(t, s)
+				// Identify this server's child without inspecting unrelated state directories.
+				until := time.Now().Add(4 * time.Second)
+				for state == "" && time.Now().Before(until) {
+					out, err := exec.Command("ps", "-axo", "ppid=,command=").Output()
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, line := range strings.Split(string(out), "\n") {
+						fields := strings.Fields(line)
+						if len(fields) < 4 || fields[0] != strconv.Itoa(s.cmd.Process.Pid) {
+							continue
+						}
+						for i, field := range fields[:len(fields)-1] {
+							if field == WorkerCommand && filepath.Dir(fields[i+1]) == "/tmp" && strings.HasPrefix(filepath.Base(fields[i+1]), stateDirPrefix) {
+								state = fields[i+1]
+								break
+							}
+						}
+					}
+					if state == "" {
+						time.Sleep(5 * time.Millisecond)
+					}
+				}
+				if state == "" {
+					t.Fatal("worker never started")
+				}
+			case "relay":
+				client := s.connect(t)
+				host, err := realGuestCommand(client, "hostname")
+				if err != nil {
+					t.Fatal(err)
+				}
+				state = filepath.Join("/tmp", stateDirPrefix+host[strings.LastIndex(host, "-")+1:])
+			}
+			if err := s.cmd.Process.Kill(); err != nil {
 				t.Fatal(err)
 			}
-			defer conn.Close()
-			if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
-				t.Fatal(err)
+			s.killed = true
+			if state != "" {
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					_, err := os.Stat(state)
+					if errors.Is(err, os.ErrNotExist) {
+						break
+					}
+					if err != nil || time.Now().After(deadline) {
+						t.Fatalf("crashed service left worker state: %v", err)
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
 			}
-			transport, channels, requests, err := ssh.NewClientConn(conn, listener.Addr().String(), sshConfig)
-			if err != nil {
-				t.Fatalf("SSH authentication: %v", err)
+			files, err := os.ReadDir(s.scratch)
+			if err != nil || len(files) != 0 {
+				t.Fatalf("crashed service left %d temporary names: %v", len(files), err)
 			}
-			client := ssh.NewClient(transport, channels, requests)
-			defer client.Close()
-			hostName, err := realGuestCommand(client, "hostname")
-			suffix := hostName[strings.LastIndex(hostName, "-")+1:]
-			if _, parseErr := strconv.ParseUint(suffix, 10, 32); err != nil || parseErr != nil {
-				t.Fatalf("look up guest state from hostname %q: %v", hostName, err)
+			if out, err := realGuestCommand(active, "echo alive"); err != nil || out != "alive" {
+				t.Fatalf("surviving guest: %s %v", out, err)
 			}
-			state = filepath.Join("/tmp", stateDirPrefix+suffix)
-			if _, err := os.Stat(state); err != nil {
-				t.Fatalf("missing running worker state: %v", err)
-			}
-			checkRealGuest(t, client)
 		})
 	}
+	survivor.connect(t)
+	restarted := start(t, 512, 1)
+	restarted.sshConfig.HostKeyCallback = survivor.sshConfig.HostKeyCallback
+	restarted.connect(t)
+}
+
+func testRAMCapacity(t *testing.T, ctx context.Context, binary, kernel, fixture string) {
+	ref, err := name.ParseReference(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := remote.Image(ref, remote.WithContext(ctx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		count, size int
+	}{
+		{"empty", 65000, 0}, {"small", 65536, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var raw bytes.Buffer
+			w := tar.NewWriter(&raw)
+			for i := range tc.count {
+				if err := w.WriteHeader(&tar.Header{Name: fmt.Sprintf("dense/%d", i), Mode: 0644, Size: int64(tc.size)}); err != nil {
+					t.Fatal(err)
+				}
+				if tc.size > 0 {
+					if _, err := w.Write([]byte{'x'}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			layer, err := tarball.LayerFromReader(&raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			img, err := mutate.AppendLayers(base, layer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			image := publishGuestImage(t, ctx, img)
+			home := t.TempDir()
+			if tc.size > 0 {
+				var cold string
+				for range 2 {
+					_, err := launchService(t, ctx, binary, kernel, image, home, 0, 512, 1)
+					if err == nil {
+						t.Fatal("insufficient memory admitted")
+					}
+					_, reason, ok := strings.Cut(err.Error(), "microvm.memory_mib 512 needs at least ")
+					if !ok || (cold != "" && reason != cold) {
+						t.Fatalf("RAM admission: %v", err)
+					}
+					cold = reason
+				}
+			}
+			svc, err := launchService(t, ctx, binary, kernel, image, home, 0, 0, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := svc.connect(t)
+			output, err := realGuestCommand(c, "set -e; touch capacity-test; find /dense -type f | wc -l; stat -f -c '%S %b %a %c %d' .; cat /proc/cmdline")
+			if err != nil {
+				t.Fatalf("inspect tmpfs: %v %s", err, output)
+			}
+			var count, blockSize, blocks, available, inodes, free uint64
+			if _, err := fmt.Sscan(output, &count, &blockSize, &blocks, &available, &inodes, &free); err != nil {
+				t.Fatal(err)
+			}
+			if count != uint64(tc.count) || free < 512 || available*blockSize < 16*mib ||
+				!strings.Contains(output, fmt.Sprintf("sshvm.tmpfs_mib=%d ", blocks*blockSize/mib)) ||
+				!strings.Contains(output, fmt.Sprintf("sshvm.tmpfs_inodes=%d", inodes)) {
+				t.Fatalf("unexpected guest capacity: %s", output)
+			}
+			t.Logf("tmpfs %d MiB, %d blocks of %d bytes, %d inode slots, %d free", blocks*blockSize/mib, blocks, blockSize, inodes, free)
+		})
+	}
+}
+
+func buildIncompletePackage(t *testing.T, ctx context.Context, dir string) string {
+	t.Helper()
+	asset, err := filepath.Abs("assets/guest-bootstrap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlay := filepath.Join(dir, "overlay.json")
+	writeFixtureJSON(t, overlay, map[string]any{"Replace": map[string]string{asset: ""}})
+	binary := filepath.Join(dir, "missing-bootstrap")
+	cmd := exec.CommandContext(ctx, "go", "build", "-overlay", overlay, "-o", binary, ".")
+	cmd.Dir = "../.."
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build negative control: %s: %v", out, err)
+	}
+	if runtime.GOOS == "darwin" {
+		cmd = exec.CommandContext(ctx, "codesign", "--force", "--sign", "-", "--entitlements", "../../virtualization.entitlements", binary)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("sign negative control: %s: %v", out, err)
+		}
+	}
+	return binary
+}
+
+func writeFixtureJSON(t *testing.T, path string, value any) {
+	t.Helper()
+	b, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type packagedService struct {
+	address   string
+	sshConfig *ssh.ClientConfig
+	logPath   string
+	cmd       *exec.Cmd
+	scratch   string
+	killed    bool
+}
+
+func startPackagedService(t *testing.T, ctx context.Context, binary, kernel, image string, disk uint64) (*packagedService, error) {
+	t.Helper()
+	return launchService(t, ctx, binary, kernel, image, t.TempDir(), disk, 0, 1)
+}
+
+func launchService(t *testing.T, ctx context.Context, binary, kernel, image, home string, disk, memory uint64, slots int) (*packagedService, error) {
+	t.Helper()
+	scratch := t.TempDir()
+	configDir := t.TempDir()
+	cache := filepath.Join(home, ".cache")
+	if runtime.GOOS == "darwin" {
+		cache = filepath.Join(home, "Library", "Caches")
+	}
+	hostDir := filepath.Join(cache, "ssh-container-on-demand")
+	if err := os.MkdirAll(hostDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	signer := func(dir string) ssh.Signer {
+		b, err := stableHostKey(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := ssh.ParsePrivateKey(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	host, user := signer(hostDir), signer(t.TempDir())
+	keyPath := filepath.Join(configDir, "authorized.pub")
+	if err := os.WriteFile(keyPath, ssh.MarshalAuthorizedKey(user.PublicKey()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(configDir, "config.json")
+	writeFixtureJSON(t, config, map[string]any{"microvm": map[string]any{"kernel": map[string]string{"path": kernel}, "image": image, "ssh_public_key": keyPath, "disk_size_mib": disk, "memory_mib": memory}})
+	logPath := filepath.Join(configDir, "service.log")
+	logs, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, binary, "--config", config, "serve", "--listen", "127.0.0.1:0", "--boot-timeout", "90s", "--max-connections", strconv.Itoa(slots))
+	cmd.Env = append(os.Environ(), "HOME="+home, "XDG_CACHE_HOME="+cache, "TMPDIR="+scratch, "DOCKER_CONFIG="+home)
+	cmd.Stdout, cmd.Stderr = logs, logs
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 5 * time.Second
+	err = cmd.Start()
+	logs.Close()
+	if err != nil {
+		return nil, err
+	}
+	done := make(chan struct{})
+	var exitErr error
+	go func() { exitErr = cmd.Wait(); close(done) }()
+	starting := true
+	svc := &packagedService{logPath: logPath, cmd: cmd, scratch: scratch, sshConfig: &ssh.ClientConfig{User: "shell", Auth: []ssh.AuthMethod{ssh.PublicKeys(user)}, HostKeyCallback: ssh.FixedHostKey(host.PublicKey())}}
+	t.Cleanup(func() {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-done:
+		case <-time.After(6 * time.Second):
+			_ = cmd.Process.Kill()
+			<-done
+			t.Error("service teardown timed out")
+		}
+		if !starting && exitErr != nil && !svc.killed {
+			t.Errorf("service shutdown: %v", exitErr)
+		}
+		files, err := os.ReadDir(scratch)
+		if err != nil || len(files) != 0 {
+			t.Errorf("service scratch after shutdown: %v, %v", files, err)
+		}
+	})
+	deadline := time.NewTimer(30 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		logs, err := os.ReadFile(logPath)
+		if err != nil {
+			return nil, err
+		}
+		for _, line := range strings.Split(string(logs), "\n") {
+			if _, addr, ok := strings.Cut(line, "listening for SSH connections on "); ok {
+				starting = false
+				svc.address = addr
+				return svc, nil
+			}
+		}
+		select {
+		case <-done:
+			logs, _ = os.ReadFile(logPath)
+			return nil, fmt.Errorf("service startup: %v: %s", exitErr, logs)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-deadline.C:
+			return nil, fmt.Errorf("service listen timeout: %s", logs)
+		case <-tick.C:
+		}
+	}
+}
+
+func (s *packagedService) connect(t *testing.T) *ssh.Client {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", s.address, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s.authenticate(t, conn)
+}
+
+func (s *packagedService) authenticate(t *testing.T, conn net.Conn) *ssh.Client {
+	t.Helper()
+	t.Cleanup(func() { conn.Close() })
+	if err := conn.SetDeadline(time.Now().Add(100 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	transport, ch, reqs, err := ssh.NewClientConn(conn, s.address, s.sshConfig)
+	if err != nil {
+		logs, _ := os.ReadFile(s.logPath)
+		t.Fatalf("SSH authentication: %v; %s", err, logs)
+	}
+	client := ssh.NewClient(transport, ch, reqs)
+	hostname, err := realGuestCommand(client, "hostname")
+	suffix := hostname[strings.LastIndex(hostname, "-")+1:]
+	if _, parseErr := strconv.ParseUint(suffix, 10, 32); err != nil || parseErr != nil {
+		t.Fatalf("guest hostname %q: %v", hostname, err)
+	}
+	state := filepath.Join("/tmp", stateDirPrefix+suffix)
+	if _, err := os.Stat(state); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		client.Close()
+		deadline := time.Now().Add(6 * time.Second)
+		for {
+			_, err := os.Stat(state)
+			if errors.Is(err, os.ErrNotExist) {
+				return
+			}
+			if err != nil || time.Now().After(deadline) {
+				t.Errorf("worker state survived disconnect: %v", err)
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	})
+	return client
 }
 
 func realGuestImage(t *testing.T, ctx context.Context, reference, scratch string) string {
@@ -177,6 +588,8 @@ func realGuestImage(t *testing.T, ctx context.Context, reference, scratch string
 		header tar.Header
 		data   []byte
 	}{
+		{tar.Header{Name: "var/work/only", Mode: 0644}, nil},
+		{tar.Header{Name: "var/old", Mode: 0644}, nil},
 		{tar.Header{Name: "tmp", Typeflag: tar.TypeDir, Mode: 01777}, nil},
 		{tar.Header{Name: "bin/sshvm-pty-probe", Mode: 0755}, program},
 		{tar.Header{Name: "var/sshvm-owner", Mode: 0640, Uid: 123, Gid: 456}, []byte("owned\n")},
@@ -200,11 +613,31 @@ func realGuestImage(t *testing.T, ctx context.Context, reference, scratch string
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := filepath.Join(scratch, "rootfs.tar")
-	if err := exportRootFS(image, root); err != nil {
+	upper := testLayer(t, tar.Header{Name: "var/work/.wh.only"}, tar.Header{Name: "var/old", Typeflag: tar.TypeSymlink, Linkname: "sshvm-owner"})
+	image, err = mutate.AppendLayers(image, upper)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return root
+	return publishGuestImage(t, ctx, image)
+}
+
+func publishGuestImage(t *testing.T, ctx context.Context, image v1.Image) string {
+	t.Helper()
+	srv := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	t.Cleanup(srv.Close)
+	repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := image.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := repo.Digest(digest.String())
+	if err := remote.Write(dest, image, remote.WithContext(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	return dest.Name()
 }
 
 func realGuestCommand(client *ssh.Client, command string) (string, error) {
@@ -219,7 +652,27 @@ func realGuestCommand(client *ssh.Client, command string) (string, error) {
 
 func checkRealGuest(t *testing.T, client *ssh.Client) {
 	t.Helper()
-	output, err := realGuestCommand(client, "set -e; id -u; id -g; pwd; touch smoke; test ! -w /bin/sshvm-pty-probe; stat -c '%u:%g %a' /bin/sshvm-pty-probe /tmp /var/sshvm-owner")
+	for _, code := range []int{0, 23} {
+		started := time.Now()
+		result, err := realGuestCommand(client, fmt.Sprintf("echo marker; sleep 8 & exit %d", code))
+		var exit *ssh.ExitError
+		if result != "marker" || (code == 0 && err != nil) || (code != 0 && (!errors.As(err, &exit) || exit.ExitStatus() != code)) || time.Since(started) > 5*time.Second {
+			t.Fatalf("foreground status %d with inherited pipes: %q, %v", code, result, err)
+		}
+	}
+	eof, err := client.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eof.Stdin = strings.NewReader("input")
+	copied, err := eof.Output("cat; exit 17")
+	eof.Close()
+	var eofStatus *ssh.ExitError
+	if string(copied) != "input" || !errors.As(err, &eofStatus) || eofStatus.ExitStatus() != 17 {
+		t.Fatalf("stdin EOF: %q, %v", copied, err)
+	}
+
+	output, err := realGuestCommand(client, "set -e; test -d /var/work; test ! -e /var/work/only; test \"$(readlink /var/old)\" = sshvm-owner; id -u; id -g; pwd; touch smoke; test ! -w /bin/sshvm-pty-probe; stat -c '%u:%g %a' /bin/sshvm-pty-probe /tmp /var/sshvm-owner")
 	if err != nil || output != "1000\n1000\n/home/shell\n0:0 755\n0:0 1777\n123:456 640" {
 		t.Fatalf("guest identity and filesystem metadata = %q, %v", output, err)
 	}

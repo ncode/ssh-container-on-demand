@@ -15,7 +15,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if len(os.Args) == 11 && os.Args[1] == WorkerCommand {
+	if len(os.Args) == 10 && os.Args[1] == WorkerCommand {
 		os.Args = append([]string{os.Args[0], "-test.run=^TestMicroVMWorkerHelper$", "--"}, os.Args[1:]...)
 	}
 	os.Exit(m.Run())
@@ -31,7 +31,12 @@ func TestServeDisposableGuests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := &Server{executable: executable, image: base, kernel: "kernel", initrd: "initrd", resources: Resources{CPUs: 2, MemoryMiB: 768, DiskSizeMiB: 384}, maxConnections: 2, bootTimeout: 5 * time.Second}
+	initrd, err := anonymousArchive(strings.NewReader("boot fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer initrd.Close()
+	server := &Server{executable: executable, image: base, kernel: "kernel", initrd: initrd, resources: Resources{CPUs: 2, MemoryMiB: 768, DiskSizeMiB: 384}, maxConnections: 2, bootTimeout: 5 * time.Second}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -141,10 +146,10 @@ func TestMicroVMWorkerHelper(t *testing.T) {
 	if args == nil {
 		return
 	}
-	if len(args) != 10 || args[0] != WorkerCommand {
+	if len(args) != 9 || args[0] != WorkerCommand {
 		t.Fatalf("unexpected worker arguments: %q", args)
 	}
-	if got := strings.Join(args[5:8], " "); got != "2 768 384" {
+	if got := strings.Join(args[4:7], " "); got != "2 768 384" {
 		t.Fatalf("worker resources = %q", got)
 	}
 	dir := args[1]
@@ -163,10 +168,16 @@ func TestMicroVMWorkerHelper(t *testing.T) {
 	if err != nil || !os.SameFile(info, pathInfo) {
 		t.Fatalf("worker state descriptor does not identify its directory: %v", err)
 	}
-	if hostname := args[8]; !hostnamePattern.MatchString(hostname) || !strings.HasSuffix(hostname, "-"+strings.TrimPrefix(filepath.Base(dir), stateDirPrefix)) {
+	if hostname := args[7]; !hostnamePattern.MatchString(hostname) || !strings.HasSuffix(hostname, "-"+strings.TrimPrefix(filepath.Base(dir), stateDirPrefix)) {
 		t.Fatalf("worker hostname = %q for state %q", hostname, dir)
 	}
-	data, err := os.ReadFile(args[4])
+	boot := os.NewFile(5, "initramfs")
+	defer boot.Close()
+	fixture := make([]byte, 12)
+	if _, err := boot.ReadAt(fixture, 0); err != nil || string(fixture) != "boot fixture" {
+		t.Fatalf("boot descriptor: %v", err)
+	}
+	data, err := os.ReadFile(args[3])
 	if err != nil || string(data) != "base" {
 		t.Fatalf("root filesystem = %q, error = %v", data, err)
 	}

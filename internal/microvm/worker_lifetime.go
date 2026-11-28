@@ -11,16 +11,25 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
 // RunWorker owns a single VM until it stops or its serving process exits.
-func RunWorker(dir, kernel, initrd, rootfs string, resources Resources, hostname string) error {
+func RunWorker(dir, kernel, rootfs string, resources Resources, hostname string) error {
+	for _, fd := range []int{3, 4, 5} {
+		syscall.CloseOnExec(fd)
+	}
 	parent := os.NewFile(3, "parent-lifetime")
 	state := os.NewFile(4, "worker-state")
 	defer parent.Close()
 	defer state.Close()
+	initrd := os.NewFile(5, "initramfs")
+	defer initrd.Close()
 	err := runOwnedWorker(dir, parent, state, func(ctx context.Context) error {
+		if info, err := initrd.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			return errors.New("worker requires an inherited initramfs")
+		}
 		return runWorkerVM(ctx, dir, kernel, initrd, rootfs, resources, hostname)
 	})
 	if errors.Is(err, context.Canceled) {

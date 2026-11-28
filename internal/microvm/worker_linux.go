@@ -41,7 +41,7 @@ func dialGuestSSH(ctx context.Context, dialer *net.Dialer, socket string) (net.C
 	return dialCloudVSock(ctx, dialer, socket)
 }
 
-func runWorkerVM(ctx context.Context, dir, kernel, initrd, rootfs string, resources Resources, hostname string) error {
+func runWorkerVM(ctx context.Context, dir, kernel string, initrd *os.File, rootfs string, resources Resources, hostname string) error {
 	if !hostnamePattern.MatchString(hostname) {
 		return errors.New("invalid guest hostname")
 	}
@@ -60,16 +60,21 @@ func runWorkerVM(ctx context.Context, dir, kernel, initrd, rootfs string, resour
 	defer root.Close()
 	disks := []string{"path=/proc/self/fd/3,readonly=on,image_type=raw"}
 	cmdline := "console=hvc0 rdinit=/init panic=1 sshvm.hostname=" + hostname
+	tmpfs, err := resources.tmpfsCommandLine()
+	if err != nil {
+		return err
+	}
+	cmdline += tmpfs
 	if resources.DiskSizeMiB != 0 {
 		privateDisk := filepath.Join(dir, "rootfs.ext4")
-		if err := createRootDisk(privateDisk, int64(resources.DiskSizeMiB)*mib, resources.DiskInodes); err != nil {
+		if err := createRootDisk(privateDisk, int64(resources.DiskSizeMiB)*mib, resources.RootInodes); err != nil {
 			return err
 		}
 		disks = append(disks, "path="+privateDisk+",image_type=raw")
 		cmdline += " sshvm.disk=ext4"
 	}
 	args := []string{
-		"--kernel", kernel, "--initramfs", initrd, "--cmdline", cmdline,
+		"--kernel", kernel, "--initramfs", "/proc/self/fd/4", "--cmdline", cmdline,
 		"--cpus", fmt.Sprintf("boot=%d", resources.CPUs),
 		"--memory", fmt.Sprintf("size=%dM", resources.MemoryMiB),
 		"--console", "file=" + filepath.Join(dir, "serial.log"),
@@ -78,7 +83,7 @@ func runWorkerVM(ctx context.Context, dir, kernel, initrd, rootfs string, resour
 		"--disk",
 	}
 	cmd := exec.CommandContext(ctx, "cloud-hypervisor", append(args, disks...)...)
-	cmd.ExtraFiles = []*os.File{root}
+	cmd.ExtraFiles = []*os.File{root, initrd}
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	// Linux ties the parent-death signal to the calling thread.

@@ -17,6 +17,9 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 )
 
+const maxIndexEntries = 200_000
+const maxIndexBytes = 256 << 20
+
 type imageEntry struct {
 	header tar.Header
 	layer  int
@@ -29,8 +32,8 @@ func exportRootFS(img v1.Image, filename string) error {
 	}
 	files := make(map[string]*imageEntry)
 	for i, layer := range layers {
-		if err := mergeImageLayer(layer, i, files); err != nil {
-			return fmt.Errorf("apply OCI layer %d: %w", i+1, err)
+		if err := mergeImageLayer(layer, i, files, indexBudget{maxIndexEntries, maxIndexBytes}); err != nil {
+			return fmt.Errorf("apply OCI layer %d (metadata limits %d entries, %d MiB): %w", i+1, maxIndexEntries, maxIndexBytes>>20, err)
 		}
 	}
 	out, err := os.OpenFile(filename, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
@@ -44,7 +47,47 @@ func exportRootFS(img v1.Image, filename string) error {
 	return nil
 }
 
-func mergeImageLayer(layer v1.Layer, index int, files map[string]*imageEntry) error {
+// The fixed charge covers the entry, map slots and temporary link/export indexes.
+type indexBudget struct {
+	entries int
+	bytes   int64
+}
+
+func (b *indexBudget) take(name string, h *tar.Header) error {
+	if b.entries <= 0 {
+		return errors.New("OCI metadata entry limit exceeded")
+	}
+	charge := int64(1024) + 4*int64(len(name))
+	if h != nil {
+		charge += int64(len(h.Name) + len(h.Linkname) + len(h.Uname) + len(h.Gname))
+		for _, records := range []map[string]string{h.PAXRecords, h.Xattrs} {
+			for k, v := range records {
+				charge += 128 + int64(len(k)) + int64(len(v))
+			}
+		}
+	}
+	if charge > b.bytes {
+		return errors.New("OCI metadata byte limit exceeded")
+	}
+	b.entries--
+	b.bytes -= charge
+	return nil
+}
+
+func mergeImageLayer(layer v1.Layer, index int, files map[string]*imageEntry, budget indexBudget) error {
+	// Recount surviving names and distinct headers. Deleted names and resolved
+	// link records from the previous layer no longer occupy the index.
+	seen := make(map[*imageEntry]bool)
+	for name, entry := range files {
+		var h *tar.Header
+		if !seen[entry] {
+			h = &entry.header
+			seen[entry] = true
+		}
+		if err := budget.take(name, h); err != nil {
+			return err
+		}
+	}
 	stream, err := layer.Uncompressed()
 	if err != nil {
 		return err
@@ -66,6 +109,9 @@ func mergeImageLayer(layer v1.Layer, index int, files map[string]*imageEntry) er
 		if !fs.ValidPath(name) || name == "." && header.Typeflag != tar.TypeDir {
 			return fmt.Errorf("invalid OCI path %q", header.Name)
 		}
+		if err := budget.take(name, header); err != nil {
+			return err
+		}
 		base, dir := path.Base(name), path.Dir(name)
 		if base == ".wh..wh..opq" {
 			opaque[dir] = true
@@ -80,7 +126,7 @@ func mergeImageLayer(layer v1.Layer, index int, files map[string]*imageEntry) er
 		}
 		if header.Typeflag == tar.TypeSymlink && !path.IsAbs(header.Linkname) &&
 			!fs.ValidPath(path.Join(dir, header.Linkname)) {
-			continue
+			return fmt.Errorf("unsupported relative symlink target for %q", name)
 		}
 		if _, exists := additions[name]; exists {
 			return fmt.Errorf("duplicate OCI path %q", name)
@@ -97,6 +143,32 @@ func mergeImageLayer(layer v1.Layer, index int, files map[string]*imageEntry) er
 		}
 	}
 	maps.Copy(files, additions)
+	ensureDirs := func(dir string) error {
+		for dir != "." {
+			if entry := files[dir]; entry != nil {
+				if entry.header.Typeflag != tar.TypeDir {
+					return fmt.Errorf("OCI parent %q is not a directory", dir)
+				}
+				break
+			}
+			if err := budget.take(dir, nil); err != nil {
+				return err
+			}
+			files[dir] = &imageEntry{header: tar.Header{Name: dir, Typeflag: tar.TypeDir, Mode: 0755}, layer: index}
+			dir = path.Dir(dir)
+		}
+		return nil
+	}
+	for dir := range opaque {
+		if err := ensureDirs(dir); err != nil {
+			return err
+		}
+	}
+	for name := range additions {
+		if err := ensureDirs(path.Dir(name)); err != nil {
+			return err
+		}
+	}
 	for name, entry := range additions {
 		if entry.header.Typeflag == tar.TypeLink {
 			if _, err := resolveImageLink(files, name); err != nil {
@@ -146,7 +218,7 @@ func writeImageTar(out io.Writer, files map[string]*imageEntry, layers []v1.Laye
 	limited := &archiveWriter{out: out, available: maxRootFSBytes}
 	writer := tar.NewWriter(limited)
 	names := make(map[*imageEntry]string)
-	payloads := make([]map[string]string, len(layers))
+	payloads := make(map[int]map[string]string)
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		entry := files[name]
 		if first, linked := names[entry]; linked {
@@ -170,7 +242,8 @@ func writeImageTar(out io.Writer, files map[string]*imageEntry, layers []v1.Laye
 			return err
 		}
 	}
-	for i, entries := range payloads {
+	for i := range layers {
+		entries := payloads[i]
 		if len(entries) != 0 {
 			if err := writeLayerPayloads(writer, layers[i], entries); err != nil {
 				return fmt.Errorf("write OCI layer %d payloads: %w", i+1, err)

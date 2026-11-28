@@ -62,11 +62,11 @@ func PrepareOCI(ctx context.Context, reference string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return prepareCachedRootFS(cache, img, digest)
+	return prepareCachedRootFS(ctx, cache, img, digest)
 }
 
-func prepareCachedRootFS(cache string, img v1.Image, digest v1.Hash) (string, error) {
-	disk := filepath.Join(cache, "rootfs-v2-"+digest.Algorithm+"-"+digest.Hex+".tar")
+func prepareCachedRootFS(ctx context.Context, cache string, img v1.Image, digest v1.Hash) (string, error) {
+	disk := filepath.Join(cache, "rootfs-v3-"+digest.Algorithm+"-"+digest.Hex+".tar")
 	if info, err := os.Stat(disk); err == nil {
 		if !info.Mode().IsRegular() || info.Size() == 0 || info.Size()%512 != 0 {
 			return "", fmt.Errorf("invalid cached root filesystem %s", disk)
@@ -87,6 +87,9 @@ func prepareCachedRootFS(cache string, img v1.Image, digest v1.Hash) (string, er
 		return "", fmt.Errorf("export OCI root filesystem: %w", err)
 	}
 	if err := os.Chmod(prepared, 0400); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	if err := os.Link(prepared, disk); err != nil {
@@ -141,7 +144,7 @@ func KernelPath(path string) (string, error) {
 	defer file.Close()
 	if x86 {
 		binary, err := elf.NewFile(file)
-		if err != nil || binary.Class != elf.ELFCLASS64 || binary.Machine != elf.EM_X86_64 {
+		if err != nil || !hasPVHEntry(binary) {
 			return "", fmt.Errorf("microvm.kernel.path must be %s", format)
 		}
 		return path, nil

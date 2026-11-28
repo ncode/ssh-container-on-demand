@@ -13,7 +13,7 @@ const maxRootFSBytes = 1 << 30
 
 type Resources struct {
 	CPUs, MemoryMiB, DiskSizeMiB uint64
-	DiskInodes                   uint32
+	RootInodes                   uint32
 }
 
 func rootFSSize(path string) (uint64, error) {
