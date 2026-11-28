@@ -144,3 +144,13 @@ func terminateOwner(p processID) error {
 	}
 	return unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0)
 }
+
+func TestRejectNonKVMDevice(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "device")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkKVM(path); !errors.Is(err, unix.ENOTTY) {
+		t.Fatal("expected KVM API diagnostic for ordinary file", err)
+	}
+}

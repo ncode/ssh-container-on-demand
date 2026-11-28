@@ -22,11 +22,26 @@ func CheckBackend() error {
 	if _, err := exec.LookPath("cloud-hypervisor"); err != nil {
 		return fmt.Errorf("find cloud-hypervisor on PATH: %w", err)
 	}
-	kvm, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
+	return checkKVM("/dev/kvm")
+}
+
+func checkKVM(path string) error {
+	kvm, err := os.OpenFile(path, os.O_RDWR|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return fmt.Errorf("open KVM device: %w", err)
 	}
-	return kvm.Close()
+	defer kvm.Close()
+	// Stable constants from linux/kvm.h, KVM_GET_API_VERSION and KVM_API_VERSION.
+	const getAPIVersion = 0xae00
+	const supported = 12
+	version, err := unix.IoctlRetInt(int(kvm.Fd()), getAPIVersion)
+	if err != nil {
+		return fmt.Errorf("query KVM API version: %w", err)
+	}
+	if version != supported {
+		return fmt.Errorf("KVM API version %d, require %d", version, supported)
+	}
+	return nil
 }
 
 func hostResourceLimits() (minCPU, maxCPU, minMemory, maxMemory uint64, source string, err error) {

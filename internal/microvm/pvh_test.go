@@ -29,7 +29,7 @@ func TestPVHKernel(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var data bytes.Buffer
-			header := elf.Header64{Type: uint16(elf.ET_EXEC), Machine: uint16(elf.EM_X86_64), Version: 1, Phoff: 64, Ehsize: 64, Phentsize: 56, Phnum: 2}
+			header := elf.Header64{Type: uint16(elf.ET_EXEC), Machine: uint16(elf.EM_X86_64), Version: 1, Entry: 1 << 20, Phoff: 64, Ehsize: 64, Phentsize: 56, Phnum: 2}
 			copy(header.Ident[:], "\x7fELF\x02\x01\x01")
 			put := func(v any) {
 				if err := binary.Write(&data, binary.LittleEndian, v); err != nil {
@@ -57,7 +57,7 @@ func loadFixture(t *testing.T, extra elf.Prog64, beforeNote, truncatedEntry bool
 	// Three program headers, one 20-byte note, and 16 physical entry bytes.
 	const noteOffset = 64 + 3*56
 	const payload = noteOffset + 20
-	header := elf.Header64{Type: uint16(elf.ET_EXEC), Machine: uint16(elf.EM_X86_64), Version: 1, Phoff: 64, Ehsize: 64, Phentsize: 56, Phnum: 3}
+	header := elf.Header64{Type: uint16(elf.ET_EXEC), Machine: uint16(elf.EM_X86_64), Version: 1, Entry: 1 << 20, Phoff: 64, Ehsize: 64, Phentsize: 56, Phnum: 3}
 	copy(header.Ident[:], "\x7fELF\x02\x01\x01")
 	entry := elf.Prog64{Type: uint32(elf.PT_LOAD), Flags: uint32(elf.PF_R | elf.PF_W), Paddr: 0x1000, Off: payload, Filesz: 16, Memsz: 32}
 	if truncatedEntry {
@@ -145,5 +145,29 @@ func TestPackagedKernelPreflight(t *testing.T) {
 		} else if requests.Load() == 0 {
 			t.Fatalf("compatible kernel did not reach fixture registry: %s", log)
 		}
+	}
+}
+
+func TestPVHBackendEntryAndNoteSelection(t *testing.T) {
+	// The extra note points at an unrelated, empty note header in the zero-filled segment.
+	const payload = 64 + 3*56 + 20
+	note := elf.Prog64{Type: uint32(elf.PT_NOTE), Off: payload, Filesz: 12, Align: 4}
+	for _, tc := range []struct {
+		name          string
+		entry         uint64
+		before, valid bool
+	}{
+		{"at floor, final PVH note", 1 << 20, true, true},
+		{"entry below high memory", 1<<20 - 1, true, false},
+		{"trailing unrelated note", 1 << 20, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := loadFixture(t, note, tc.before, false)
+			binary.LittleEndian.PutUint64(data[24:32], tc.entry)
+			err := validatePVH(bytes.NewReader(data), int64(len(data)))
+			if (err == nil) != tc.valid {
+				t.Fatalf("unexpected preflight result %v", err)
+			}
+		})
 	}
 }
