@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -13,8 +14,17 @@ import (
 	"strings"
 )
 
+type cgroupFS interface {
+	fs.FS
+	// openGroup verifies the directory and the opened file belong to mountID.
+	// A missing file in a verified directory returns fs.ErrNotExist.
+	openGroup(mountID, dir, file string) (fs.File, error)
+}
+
+var errMountChanged = errors.New("mount table changed during memory discovery")
+
 // cgroupMemory considers hard limits visible in the process's mount namespace.
-func cgroupMemory(root fs.FS, physical uint64) (uint64, string, error) {
+func cgroupMemory(root cgroupFS, physical uint64) (uint64, string, error) {
 	for range 2 {
 		groups, err := fs.ReadFile(root, "proc/self/cgroup")
 		if errors.Is(err, fs.ErrNotExist) {
@@ -36,18 +46,14 @@ func cgroupMemory(root fs.FS, physical uint64) (uint64, string, error) {
 		if err != nil {
 			return 0, "", err
 		}
-		if bytes.Equal(groups, current) {
+		if bytes.Equal(groups, current) && !errors.Is(limitErr, errMountChanged) {
 			return capacity, source, limitErr
 		}
 	}
-	return 0, "", errors.New("process cgroup membership changed during memory discovery")
+	return 0, "", errors.New("process membership or mounts changed during memory discovery")
 }
 
-func memoryFromGroups(root fs.FS, physical uint64, groups []byte) (uint64, string, error) {
-	read := func(file string) (string, error) {
-		data, err := fs.ReadFile(root, strings.TrimPrefix(file, "/"))
-		return strings.TrimSpace(string(data)), err
-	}
+func memoryFromGroups(root cgroupFS, physical uint64, groups []byte) (amount uint64, label string, resultErr error) {
 	member, kind := "", ""
 	for line := range strings.SplitSeq(string(groups), "\n") {
 		if line == "" {
@@ -73,6 +79,14 @@ func memoryFromGroups(root fs.FS, physical uint64, groups []byte) (uint64, strin
 	if err != nil {
 		return 0, "", err
 	}
+	defer func() {
+		current, err := fs.ReadFile(root, "proc/self/mountinfo")
+		if err != nil {
+			amount, label, resultErr = 0, "", err
+		} else if !bytes.Equal(mounts, current) {
+			amount, label, resultErr = 0, "", errMountChanged
+		}
+	}()
 	views, err := governingCgroups(root, string(mounts), kind, member)
 	if err != nil {
 		return 0, "", err
@@ -87,92 +101,127 @@ func memoryFromGroups(root fs.FS, physical uint64, groups []byte) (uint64, strin
 		}
 		return nil
 	}
-	for _, view := range views {
-		dir, mountRoot, mountPoint := view.dir, view.root, view.mount
-		if kind == "cgroup" {
-			local, err := read(path.Join(dir, "memory.limit_in_bytes"))
-			if err != nil {
-				return 0, "", err
+	// Align aliases by distance from the process leaf. A narrow bind can
+	// supply a leaf value, while a wider verified view supplies its ancestors.
+	var levels [][]cgroupView
+	for _, v := range views {
+		for depth := 0; ; depth++ {
+			if depth == len(levels) {
+				levels = append(levels, nil)
 			}
-			if err := apply(local, "cgroup v1 memory.limit_in_bytes"); err != nil {
-				return 0, "", err
-			}
-			stat, err := read(path.Join(dir, "memory.stat"))
-			if err != nil {
-				return 0, "", err
-			}
-			hasHierarchy := false
-			for row := range strings.SplitSeq(stat, "\n") {
-				key, val, _ := strings.Cut(row, " ")
-				if key == "hierarchical_memory_limit" {
-					hasHierarchy = true
-					if err := apply(val, "cgroup v1 hierarchical_memory_limit"); err != nil {
-						return 0, "", err
-					}
-				}
-			}
-			// Older memory.stat formats omit the effective hierarchy limit.
-			for !hasHierarchy && dir != mountPoint {
-				dir = path.Dir(dir)
-				hierarchy, err := read(path.Join(dir, "memory.use_hierarchy"))
-				if err != nil {
-					return 0, "", err
-				}
-				if hierarchy == "0" {
-					break
-				}
-				if hierarchy != "1" {
-					return 0, "", errors.New("invalid memory.use_hierarchy")
-				}
-				limit, err := read(path.Join(dir, "memory.limit_in_bytes"))
-				if err != nil {
-					return 0, "", err
-				}
-				if err := apply(limit, "cgroup v1 memory.limit_in_bytes"); err != nil {
-					return 0, "", err
-				}
-			}
-			continue
-		}
-		for {
-			value, err := read(path.Join(dir, "memory.max"))
-			switch {
-			case err == nil:
-				if value != "max" {
-					if err := apply(value, "cgroup v2 memory.max"); err != nil {
-						return 0, "", err
-					}
-				}
-			case !errors.Is(err, fs.ErrNotExist):
-				return 0, "", err
-			case dir != mountPoint:
-				controls, readErr := read(path.Join(path.Dir(dir), "cgroup.subtree_control"))
-				if readErr != nil {
-					return 0, "", readErr
-				}
-				if slices.Contains(strings.Fields(controls), "memory") {
-					return 0, "", err
-				}
-			case mountRoot != "/":
-				// At a delegated mount root the controlling parent may be invisible.
-				if _, e := read(path.Join(dir, "memory.current")); e == nil {
-					return 0, "", err
-				} else if !errors.Is(e, fs.ErrNotExist) {
-					return 0, "", e
-				}
-			}
-			if dir == mountPoint {
+			levels[depth] = append(levels[depth], v)
+			if v.dir == v.mount {
 				break
 			}
-			dir = path.Dir(dir)
+			v.dir = path.Dir(v.dir)
+		}
+	}
+	read := func(depth int, name string) (string, error) {
+		var cause error
+		var missing error
+		for _, v := range levels[depth] {
+			f, err := root.openGroup(v.id, v.dir, name)
+			if err == nil {
+				var data []byte
+				data, err = io.ReadAll(f)
+				f.Close()
+				if err == nil {
+					return strings.TrimSpace(string(data)), nil
+				}
+				if errors.Is(err, fs.ErrNotExist) {
+					// A deleted open file cannot prove the controller was disabled.
+					err = fmt.Errorf("cgroup control %s disappeared during read", name)
+				}
+			}
+			if errors.Is(err, fs.ErrNotExist) {
+				missing = err
+			} else {
+				cause = errors.Join(cause, err)
+			}
+		}
+		if missing != nil {
+			return "", missing
+		}
+		return "", cause
+	}
+	if kind == "cgroup" {
+		local, err := read(0, "memory.limit_in_bytes")
+		if err != nil {
+			return 0, "", err
+		}
+		if err := apply(local, "cgroup v1 memory.limit_in_bytes"); err != nil {
+			return 0, "", err
+		}
+		stat, err := read(0, "memory.stat")
+		if err != nil {
+			return 0, "", err
+		}
+		hasHierarchy := false
+		for row := range strings.SplitSeq(stat, "\n") {
+			key, val, _ := strings.Cut(row, " ")
+			if key == "hierarchical_memory_limit" {
+				hasHierarchy = true
+				if err := apply(val, "cgroup v1 hierarchical_memory_limit"); err != nil {
+					return 0, "", err
+				}
+			}
+		}
+		// Older memory.stat formats omit the effective hierarchy limit.
+		for depth := 1; !hasHierarchy && depth < len(levels); depth++ {
+			hierarchy, err := read(depth, "memory.use_hierarchy")
+			if err != nil {
+				return 0, "", err
+			}
+			if hierarchy == "0" {
+				break
+			}
+			if hierarchy != "1" {
+				return 0, "", errors.New("invalid memory.use_hierarchy")
+			}
+			limit, err := read(depth, "memory.limit_in_bytes")
+			if err != nil {
+				return 0, "", err
+			}
+			if err := apply(limit, "cgroup v1 memory.limit_in_bytes"); err != nil {
+				return 0, "", err
+			}
+		}
+		return cap, source, nil
+	}
+	for depth, level := range levels {
+		value, err := read(depth, "memory.max")
+		switch {
+		case err == nil:
+			if value != "max" {
+				if err := apply(value, "cgroup v2 memory.max"); err != nil {
+					return 0, "", err
+				}
+			}
+		case !errors.Is(err, fs.ErrNotExist):
+			return 0, "", err
+		case depth+1 < len(levels):
+			controls, readErr := read(depth+1, "cgroup.subtree_control")
+			if readErr != nil {
+				return 0, "", readErr
+			}
+			if slices.Contains(strings.Fields(controls), "memory") {
+				return 0, "", err
+			}
+		case !slices.ContainsFunc(level, func(v cgroupView) bool { return v.root == "/" }):
+			// At a delegated mount root the controlling parent may be invisible.
+			if _, e := read(depth, "memory.current"); e == nil {
+				return 0, "", err
+			} else if !errors.Is(e, fs.ErrNotExist) {
+				return 0, "", e
+			}
 		}
 	}
 	return cap, source, nil
 }
 
-type cgroupView struct{ dir, root, mount string }
+type cgroupView struct{ dir, root, mount, id string }
 
-func governingCgroups(root fs.FS, mounts, kind, member string) ([]cgroupView, error) {
+func governingCgroups(root cgroupFS, mounts, kind, member string) ([]cgroupView, error) {
 	if path.Clean(member) != member {
 		return nil, errors.New("process cgroup outside visible namespace")
 	}
@@ -188,7 +237,7 @@ func governingCgroups(root fs.FS, mounts, kind, member string) ([]cgroupView, er
 			continue
 		}
 		base, mount := decode.Replace(fields[3]), decode.Replace(fields[4])
-		view := cgroupView{mount: mount, root: base}
+		view := cgroupView{mount: mount, root: base, id: fields[0]}
 		if base == "/" || member == base || strings.HasPrefix(member, base+"/") {
 			view.dir = path.Join(mount, strings.TrimPrefix(member, base))
 			direct = append(direct, view)
@@ -197,26 +246,31 @@ func governingCgroups(root fs.FS, mounts, kind, member string) ([]cgroupView, er
 			relative = append(relative, view)
 		}
 	}
-	if len(direct) > 0 {
-		var visible []cgroupView
-		for _, v := range direct {
-			_, err := fs.Stat(root, strings.TrimPrefix(v.dir, "/"))
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
+	var verified []cgroupView
+	for _, v := range direct {
+		// A hidden directory may still have a valid alias. Retain its
+		// ancestors so a leaf-only alias cannot hide a governing limit.
+		for dir := v.dir; ; dir = path.Dir(dir) {
+			f, err := root.openGroup(v.id, dir, ".")
+			if err == nil {
+				f.Close()
+				if dir == v.dir {
+					verified = append(verified, v)
+				}
+				break
 			}
-			if err != nil {
-				return nil, err
+			if !errors.Is(err, fs.ErrNotExist) {
+				verified = append(verified, v)
+				break
 			}
-			visible = append(visible, v)
-		}
-		if len(visible) > 0 {
-			return visible, nil
+			if dir == v.mount {
+				break
+			}
 		}
 	}
-	var verified []cgroupView
 	var evidenceErr error
 	for _, v := range relative {
-		ok, err := containsCaller(root, v.dir, kind)
+		ok, err := containsCaller(root, v, kind)
 		if err != nil {
 			evidenceErr = errors.Join(evidenceErr, err)
 		}
@@ -230,7 +284,7 @@ func governingCgroups(root fs.FS, mounts, kind, member string) ([]cgroupView, er
 	return nil, errors.Join(fmt.Errorf("no verified %s mount for process membership", kind), evidenceErr)
 }
 
-func containsCaller(root fs.FS, dir, kind string) (bool, error) {
+func containsCaller(root cgroupFS, v cgroupView, kind string) (bool, error) {
 	// /proc/self/cgroup describes the thread-group leader, whose TID equals the PID.
 	list := "cgroup.threads"
 	if kind == "cgroup" {
@@ -239,7 +293,7 @@ func containsCaller(root fs.FS, dir, kind string) (bool, error) {
 	pid := strconv.Itoa(os.Getpid())
 	var cause error
 	for _, name := range []string{"cgroup.procs", list} {
-		f, err := root.Open(strings.TrimPrefix(path.Join(dir, name), "/"))
+		f, err := root.openGroup(v.id, v.dir, name)
 		if err != nil {
 			cause = errors.Join(cause, err)
 			continue

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestDelegatedMemoryAdmission(t *testing.T) {
@@ -107,6 +109,65 @@ exec "$SSHVM_BACKEND" "$@"`)
 		t.Fatalf("worker revalidation diagnostic missing: %v", err)
 	}
 	noLaunch()
+	if os.Getenv("SSHVM_TEST_CGROUP_MOUNTS") == "1" {
+		t.Run("mount-identity", func(t *testing.T) {
+			// The caller runs the test under unshare --mount --propagation private.
+			mode, err := exec.Command("findmnt", "-n", "-o", "PROPAGATION", "--target", group).Output()
+			if err != nil || strings.TrimSpace(string(mode)) != "private" {
+				t.Fatal("mount tests require a private mount namespace", err)
+			}
+			alias := t.TempDir()
+			mount := func(from, to string) func() {
+				t.Helper()
+				if err := unix.Mount(from, to, "", unix.MS_BIND, ""); err != nil {
+					t.Fatal(err)
+				}
+				mounted := true
+				detach := func() {
+					if mounted {
+						if err := unix.Unmount(to, 0); err != nil {
+							t.Fatal(err)
+						}
+						mounted = false
+					}
+				}
+				t.Cleanup(detach)
+				return detach
+			}
+			detachAlias := mount(group, alias)
+			// An empty regular file cannot supply a memory-controller value.
+			empty := filepath.Join(t.TempDir(), "empty")
+			write(empty, "")
+			uncover := mount(empty, filepath.Join(group, "memory.max"))
+			if _, err := launchService(t, ctx, binary, kernel, image, home, 512, 769, 1); err == nil || !strings.Contains(err.Error(), "effective maximum 768 MiB") {
+				t.Fatalf("above verified ceiling: %v", err)
+			}
+			exact, err := launchService(t, ctx, binary, kernel, image, home, 512, 768, 1)
+			if err != nil {
+				t.Fatalf("exact fit through alias: %v", err)
+			}
+			detachAlias()
+			if _, err := launchService(t, ctx, binary, kernel, image, home, 512, 768, 1); err == nil || !strings.Contains(err.Error(), "covered by another mount") {
+				t.Fatalf("startup with obscured ceiling: %v", err)
+			}
+			conn, err := net.DialTimeout("tcp", exact.address, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if n, err := conn.Read(buf[:]); n != 0 || err == nil {
+				t.Fatal("worker accepted a guest with an unverified limit")
+			}
+			logs, err := os.ReadFile(exact.logPath)
+			if err != nil || !strings.Contains(string(logs), "covered by another mount") {
+				t.Fatalf("worker discovery diagnostic: %s, %v", logs, err)
+			}
+			noLaunch()
+			uncover()
+			exact.connect(t)
+		})
+	}
 	limit(1536)
 	svc.connect(t)
 	if _, err := os.Stat(marker); err != nil {

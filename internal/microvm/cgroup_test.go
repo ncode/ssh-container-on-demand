@@ -44,14 +44,14 @@ func TestCgroupMemory(t *testing.T) {
 				prefix := strings.TrimPrefix(tc.membership, "0::")
 				f[path.Join("mount path", prefix, "cgroup.procs")] = &fstest.MapFile{Data: []byte(strconv.Itoa(os.Getpid()))}
 			}
-			got, _, err := cgroupMemory(f, 8<<20)
+			got, _, err := cgroupMemory(mountedFixture{FS: f}, 8<<20)
 			if (err != nil) != tc.bad || err == nil && got != tc.want {
 				t.Fatalf("capacity %d, error %v", got, err)
 			}
 		})
 	}
 	f := fstest.MapFS{"proc/self/cgroup": {Data: []byte("0::/")}, "proc/self/mountinfo": {Data: []byte(v2)}, "mount path/memory.max": {}, "mount path/cgroup.procs": {Data: []byte(strconv.Itoa(os.Getpid()))}}
-	if _, _, err := cgroupMemory(denyLimit{f}, 8<<20); !errors.Is(err, fs.ErrPermission) {
+	if _, _, err := cgroupMemory(mountedFixture{FS: denyLimit{f}}, 8<<20); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("active limit: %v", err)
 	}
 }
@@ -67,12 +67,12 @@ func (f denyLimit) Open(name string) (fs.File, error) {
 
 func TestKernelWithoutCgroupSupport(t *testing.T) {
 	f := fstest.MapFS{"proc/filesystems": {Data: []byte("nodev\tproc\n\text4\n")}}
-	got, source, err := cgroupMemory(f, 8<<20)
+	got, source, err := cgroupMemory(mountedFixture{FS: f}, 8<<20)
 	if err != nil || got != 8<<20 || source != "physical RAM" {
 		t.Fatalf("kernel without cgroups: %d %s %v", got, source, err)
 	}
 	f["proc/filesystems"] = &fstest.MapFile{Data: []byte("nodev\tproc\nnodev\tcgroup2\n")}
-	if _, _, err := cgroupMemory(f, 8<<20); !errors.Is(err, fs.ErrNotExist) {
+	if _, _, err := cgroupMemory(mountedFixture{FS: f}, 8<<20); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("missing membership on cgroup kernel: %v", err)
 	}
 }
@@ -100,7 +100,7 @@ func TestExactCgroupMembership(t *testing.T) {
 			for k, v := range tc.files {
 				f[k] = &fstest.MapFile{Data: []byte(v)}
 			}
-			got, _, err := cgroupMemory(f, 8<<30)
+			got, _, err := cgroupMemory(mountedFixture{FS: f}, 8<<30)
 			if tc.want == 0 {
 				if err == nil {
 					t.Fatal("accepted ambiguous view")
@@ -116,7 +116,7 @@ func TestExactCgroupMembership(t *testing.T) {
 
 func TestDeniedMembershipEvidence(t *testing.T) {
 	f := fstest.MapFS{"proc/self/cgroup": {Data: []byte("0::/member")}, "proc/self/mountinfo": {Data: []byte("4 2 0:4 /partial /denied rw - cgroup2 cgroup rw")}, "denied/member/memory.max": {Data: []byte("1")}}
-	if _, _, err := cgroupMemory(denyLimit{f}, 8<<20); !errors.Is(err, fs.ErrPermission) {
+	if _, _, err := cgroupMemory(mountedFixture{FS: denyLimit{f}}, 8<<20); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("expected membership permission cause, got %v", err)
 	}
 }
