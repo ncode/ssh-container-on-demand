@@ -5,11 +5,11 @@ package microvm
 import (
 	"archive/tar"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
-	"path/filepath"
 
 	"github.com/diskfs/go-diskfs/backend/file"
 	"github.com/diskfs/go-diskfs/filesystem/ext4"
@@ -103,14 +103,13 @@ func planRootDisk(filename string, sizeMiB uint64) (rootDiskPlan, error) {
 	return plan, nil
 }
 
-func (p rootDiskPlan) validate(sizeMiB uint64) error {
-	dir, err := os.MkdirTemp("", "sshvm-ext4-")
+func (p rootDiskPlan) validate(sizeMiB uint64) (err error) {
+	disk, err := openDiskProbe()
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(dir)
-	disk := filepath.Join(dir, "probe.ext4")
-	if err := createRootDisk(disk, int64(sizeMiB)*mib, p.inodes); err != nil {
+	defer func() { err = errors.Join(err, disk.Close()) }()
+	if err := formatRootDisk(disk, int64(sizeMiB)*mib, p.inodes); err != nil {
 		return fmt.Errorf("microvm.disk_size_mib %d cannot format ext4 for %d inodes: %w", sizeMiB, p.inodes, err)
 	}
 	blocks, inodes, err := rootDiskCapacity(disk)
@@ -124,12 +123,19 @@ func (p rootDiskPlan) validate(sizeMiB uint64) error {
 	return nil
 }
 
-func rootDiskCapacity(filename string) (blocks uint64, inodes uint32, err error) {
-	disk, err := os.Open(filename)
+// Unlink the empty probe before the formatter allocates any blocks.
+func openDiskProbe() (*os.File, error) {
+	disk, err := os.CreateTemp("", "sshvm-ext4-*")
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
-	defer disk.Close()
+	if err := os.Remove(disk.Name()); err != nil {
+		return nil, errors.Join(err, disk.Close())
+	}
+	return disk, nil
+}
+
+func rootDiskCapacity(disk *os.File) (blocks uint64, inodes uint32, err error) {
 	var sb [1024]byte
 	if _, err := disk.ReadAt(sb[:], 1024); err != nil {
 		return 0, 0, err
@@ -142,12 +148,19 @@ func rootDiskCapacity(filename string) (blocks uint64, inodes uint32, err error)
 	return free - min(free, reserved), binary.LittleEndian.Uint32(sb[0x10:]), nil
 }
 
-func createRootDisk(path string, size int64, inodes uint32) error {
+func createRootDisk(path string, size int64, inodes uint32) (err error) {
 	image, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
-	defer image.Close()
+	defer func() { err = errors.Join(err, image.Close()) }()
+	return formatRootDisk(image, size, inodes)
+}
+
+func formatRootDisk(image *os.File, size int64, inodes uint32) error {
+	if size <= 0 {
+		return errors.New("ext4 disk size must be positive")
+	}
 	if err := image.Truncate(size); err != nil {
 		return err
 	}
@@ -156,5 +169,5 @@ func createRootDisk(path string, size int64, inodes uint32) error {
 	if _, err := ext4.Create(file.New(image, false), size, 0, 512, &ext4.Params{InodeCount: inodes}); err != nil {
 		return fmt.Errorf("format private ext4 disk: %w", err)
 	}
-	return image.Close()
+	return nil
 }

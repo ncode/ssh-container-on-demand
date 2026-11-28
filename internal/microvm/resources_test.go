@@ -44,7 +44,12 @@ func TestPlanExt4WithManyFiles(t *testing.T) {
 	if err := createRootDisk(disk, 160*mib, plan.inodes); err != nil {
 		t.Fatal(err)
 	}
-	blocks, inodes, err := rootDiskCapacity(disk)
+	image, err := os.Open(disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer image.Close()
+	blocks, inodes, err := rootDiskCapacity(image)
 	if err != nil || inodes <= files || blocks < plan.blocks {
 		t.Fatalf("formatted disk has %d free blocks and %d free inodes: %v", blocks, inodes, err)
 	}
