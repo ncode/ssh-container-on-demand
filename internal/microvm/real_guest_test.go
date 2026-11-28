@@ -274,15 +274,15 @@ func testArchiveLifetime(t *testing.T, ctx context.Context, binary, kernel, imag
 						t.Fatalf("unexpected authentication error: %v", err)
 					}
 					conn.Close()
-					if err := guest.waitUntil(time.Now().Add(5 * time.Second)); err != nil {
+					if err := guest.assertTeardown(time.Now().Add(5*time.Second), s.stopObservedService); err != nil {
 						t.Fatal(err)
 					}
 				}
 			}
 			if phase != "interrupted-authentication" {
 				if guest != nil {
-					live, err := guest.backend.alive()
-					if err != nil || !live {
+					id, err := nativeBackend(ctx, *guest)
+					if err != nil || id != guest.backend {
 						t.Fatal("native VM exited before interruption", err)
 					}
 				}
@@ -293,7 +293,7 @@ func testArchiveLifetime(t *testing.T, ctx context.Context, binary, kernel, imag
 				}
 				s.killed = true
 				if guest != nil {
-					if err := guest.waitUntil(deadline); err != nil {
+					if err := guest.assertTeardown(deadline, s.stopObservedService); err != nil {
 						t.Fatal(err)
 					}
 					t.Logf("worker, native VM owner and state released in %s", time.Since(interrupted).Round(time.Millisecond))
@@ -426,6 +426,7 @@ type packagedService struct {
 	logPath   string
 	cmd       *exec.Cmd
 	scratch   string
+	done      <-chan struct{}
 	killed    bool
 }
 
@@ -546,7 +547,7 @@ func launchService(t *testing.T, ctx context.Context, binary, kernel, image, hom
 	var exitErr error
 	go func() { exitErr = cmd.Wait(); close(done) }()
 	starting := true
-	svc := &packagedService{logPath: logPath, cmd: cmd, scratch: scratch, sshConfig: &ssh.ClientConfig{User: "shell", Auth: []ssh.AuthMethod{ssh.PublicKeys(user)}}}
+	svc := &packagedService{done: done, logPath: logPath, cmd: cmd, scratch: scratch, sshConfig: &ssh.ClientConfig{User: "shell", Auth: []ssh.AuthMethod{ssh.PublicKeys(user)}}}
 	t.Cleanup(func() {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 		select {

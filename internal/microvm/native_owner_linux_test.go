@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"golang.org/x/sys/unix"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"testing"
+	"time"
 )
 
 func observePID(pid int) (processID, error) {
@@ -41,7 +45,34 @@ func nativeBackend(ctx context.Context, g observedGuest) (processID, error) {
 	if err != nil || pid == 0 {
 		return processID{}, err
 	}
-	return observePID(pid)
+	owner, err := observePID(pid)
+	if err != nil || owner.start == 0 {
+		return processID{}, err
+	}
+	dir := fmt.Sprintf("/proc/%d/fd", pid)
+	fds, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return processID{}, nil
+	}
+	if err != nil {
+		return processID{}, err
+	}
+	for _, fd := range fds {
+		target, err := os.Readlink(filepath.Join(dir, fd.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return processID{}, err
+		}
+		if target == "anon_inode:kvm-vm" || target == "anon_inode:[kvm-vm]" {
+			if live, err := owner.alive(); err != nil || !live {
+				return processID{}, err
+			}
+			return owner, nil
+		}
+	}
+	return processID{}, nil
 }
 
 func workerStatePath(_ context.Context, pid int) (string, error) {
@@ -63,4 +94,53 @@ func workerStatePath(_ context.Context, pid int) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+func TestBackendExecBeforeAllocation(t *testing.T) {
+	d := t.TempDir()
+	exe, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(d, "cloud-hypervisor")
+	if err := os.Symlink(exe, path); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(path, "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	owner, err := observePID(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := observedGuest{worker: owner, state: d}
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	for ctx.Err() == nil {
+		got, err := nativeBackend(ctx, g)
+		if err != nil && ctx.Err() == nil {
+			t.Fatal(err)
+		}
+		if got.start != 0 {
+			t.Fatal("backend executable counted as an allocated VM")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+const allocationEvidence = "KVM VM descriptor held by the guest backend"
+
+func terminateOwner(p processID) error {
+	fd, err := unix.PidfdOpen(p.pid, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	live, err := p.alive()
+	if err != nil || !live {
+		return err
+	}
+	return unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0)
 }

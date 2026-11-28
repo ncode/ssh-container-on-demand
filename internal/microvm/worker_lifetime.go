@@ -111,17 +111,7 @@ func runOwnedWorker(parent *os.File, announce func(context.Context, string) erro
 		return errors.Join(err, os.Remove(dir))
 	}
 	cleanup := func() {
-		// Remove contents through the held directory, even if its name was replaced.
-		entries, err := fs.ReadDir(state.FS(), ".")
-		if err == nil {
-			for _, entry := range entries {
-				err = errors.Join(err, state.RemoveAll(entry.Name()))
-			}
-		}
-		if current, e := os.Lstat(dir); e == nil && os.SameFile(identity, current) {
-			err = errors.Join(err, os.Remove(dir))
-		}
-		if err != nil {
+		if err := removeWorkerState(dir, state, identity); err != nil {
 			log.Printf("remove microVM state: %v", err)
 		}
 	}
@@ -156,4 +146,18 @@ func runOwnedWorker(parent *os.File, announce func(context.Context, string) erro
 		return err
 	}
 	return run(ctx, dir)
+}
+
+func removeWorkerState(dir string, state *os.Root, identity os.FileInfo) error {
+	// Remove contents through the held directory, even if its name was replaced.
+	entries, err := fs.ReadDir(state.FS(), ".")
+	if err == nil {
+		for _, entry := range entries {
+			err = errors.Join(err, state.RemoveAll(entry.Name()))
+		}
+	}
+	if current, e := os.Lstat(dir); e == nil && os.SameFile(identity, current) {
+		err = errors.Join(err, os.Remove(dir))
+	}
+	return err
 }

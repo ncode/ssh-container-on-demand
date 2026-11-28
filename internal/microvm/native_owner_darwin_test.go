@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ncode/ssh-container-on-demand/internal/microvm/testdata/procsignal"
 	"golang.org/x/sys/unix"
 )
 
@@ -75,3 +76,7 @@ func workerStatePath(ctx context.Context, pid int) (string, error) {
 	}
 	return "", nil
 }
+
+func terminateOwner(p processID) error { return procsignal.Terminate(p.pid, p.start) }
+
+const allocationEvidence = "native VM process holding the private guest disk"

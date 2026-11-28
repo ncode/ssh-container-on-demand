@@ -5,13 +5,16 @@ package microvm
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -53,13 +56,28 @@ func TestUnlinkedStateWithLiveOwner(t *testing.T) {
 	if err := reused.waitUntil(time.Now().Add(time.Second)); err != nil {
 		t.Fatal("PID reused by another process", err)
 	}
-	if err := cmd.Process.Kill(); err != nil {
+	if err := reused.recover(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	cmd.Wait()
+	unverified := guest
+	unverified.backend.start = 0
+	if err := unverified.recover(time.Now().Add(time.Second)); err == nil {
+		t.Fatal("accepted an unverified owner")
+	}
+	if live, err := owner.alive(); err != nil || !live {
+		t.Fatal("unrelated or unverified process was signaled", err)
+	}
+	primary := guest.assertTeardown(time.Now().Add(50*time.Millisecond), func() error { return nil })
+	if primary == nil || !strings.Contains(primary.Error(), "backend=true") {
+		t.Fatalf("lost original failure: %v", primary)
+	}
+	if err := cmd.Wait(); err == nil || cmd.ProcessState == nil {
+		t.Fatalf("surviving child was not terminated and reaped: %v", err)
+	}
 	if err := guest.waitUntil(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
+
 }
 
 type processID struct {
@@ -69,6 +87,8 @@ type processID struct {
 type observedGuest struct {
 	state           string
 	worker, backend processID
+	root            *os.Root
+	identity        os.FileInfo
 }
 
 func (p processID) alive() (bool, error) {
@@ -104,6 +124,74 @@ func (g observedGuest) waitUntil(deadline time.Time) error {
 	}
 }
 
+// Retain the original assertion even if fallback recovery succeeds.
+func (g observedGuest) assertTeardown(deadline time.Time, stopService func() error) error {
+	if primary := g.waitUntil(deadline); primary != nil {
+		return errors.Join(primary, stopService(), g.recover(time.Now().Add(5*time.Second)))
+	}
+	return nil
+}
+
+func (g observedGuest) recover(deadline time.Time) error {
+	var result error
+	for _, owner := range []processID{g.worker, g.backend} {
+		if owner.pid == 0 {
+			continue
+		}
+		if owner.start == 0 {
+			result = errors.Join(result, errors.New("unverified process identity"))
+			continue
+		}
+		if live, err := owner.alive(); err != nil {
+			result = errors.Join(result, err)
+		} else if live {
+			if err := terminateOwner(owner); err != nil && !errors.Is(err, syscall.ESRCH) {
+				still, checkErr := owner.alive()
+				if still || checkErr != nil {
+					result = errors.Join(result, err, checkErr)
+				}
+			}
+		}
+	}
+	owners := g
+	owners.state = ""
+	if err := owners.waitUntil(deadline); err != nil {
+		return errors.Join(result, err)
+	}
+	if result != nil || g.state == "" {
+		return result
+	}
+	current, err := os.Lstat(g.state)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if g.root == nil || g.identity == nil || !os.SameFile(current, g.identity) {
+		return errors.New("preserved unverified or replaced worker state")
+	}
+	return removeWorkerState(g.state, g.root, g.identity)
+}
+
+func (s *packagedService) stopObservedService() error {
+	select {
+	case <-s.done:
+		return nil
+	default:
+	}
+	s.killed = true
+	if err := s.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+	select {
+	case <-s.done:
+		return nil
+	case <-time.After(time.Second):
+		return errors.New("test service not reaped after termination")
+	}
+}
+
 func findChild(ctx context.Context, parent int, match func([]string) string) (int, string, error) {
 	out, err := exec.CommandContext(ctx, "ps", "-axww", "-o", "pid=,ppid=,command=").Output()
 	if err != nil {
@@ -132,10 +220,20 @@ func observeGuest(t *testing.T, s *packagedService) (net.Conn, *observedGuest) {
 	g := new(observedGuest)
 	t.Cleanup(func() {
 		conn.Close()
-		if g.state != "" {
-			if err := g.waitUntil(time.Now().Add(5 * time.Second)); err != nil {
+		if g.root != nil {
+			defer g.root.Close()
+		}
+		if t.Failed() {
+			if err := errors.Join(s.stopObservedService(), g.recover(time.Now().Add(5*time.Second))); err != nil {
 				t.Error(err)
 			}
+			if g.worker.start == 0 {
+				t.Error("worker ownership was not established before setup failed")
+			}
+			return
+		}
+		if err := g.assertTeardown(time.Now().Add(5*time.Second), s.stopObservedService); err != nil {
+			t.Error(err)
 		}
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -169,6 +267,16 @@ func observeGuest(t *testing.T, s *packagedService) (net.Conn, *observedGuest) {
 				t.Fatal(err)
 			}
 		}
+		if g.state != "" && g.root == nil {
+			g.root, err = os.OpenRoot(g.state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			g.identity, err = fs.Stat(g.root.FS(), ".")
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 		if g.state != "" {
 			g.backend, err = nativeBackend(ctx, *g)
 			if err != nil {
@@ -179,6 +287,7 @@ func observeGuest(t *testing.T, s *packagedService) (net.Conn, *observedGuest) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
+	t.Logf("observed %s", allocationEvidence)
 	return conn, g
 }
 
@@ -193,4 +302,37 @@ func observedStatePath(name string) string {
 		return ""
 	}
 	return name
+}
+
+func TestRecoveryPreservesReplacedState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	info, err := fs.Stat(root.FS(), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := observedGuest{state: path, root: root, identity: info}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(path, "keep")
+	if err := os.WriteFile(marker, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.recover(time.Now().Add(time.Second)); err == nil {
+		t.Fatal("accepted replaced directory")
+	}
+	if b, err := os.ReadFile(marker); err != nil || string(b) != "keep" {
+		t.Fatal("removed replacement", err)
+	}
 }
