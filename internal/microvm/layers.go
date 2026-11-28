@@ -9,7 +9,6 @@ import (
 	"io"
 	"io/fs"
 	"maps"
-	"os"
 	"path"
 	"slices"
 	"strings"
@@ -25,7 +24,7 @@ type imageEntry struct {
 	layer  int
 }
 
-func exportRootFS(img v1.Image, filename string) error {
+func exportRootFS(img v1.Image, out io.Writer) error {
 	layers, err := img.Layers()
 	if err != nil {
 		return err
@@ -36,15 +35,7 @@ func exportRootFS(img v1.Image, filename string) error {
 			return fmt.Errorf("apply OCI layer %d (metadata limits %d entries, %d MiB): %w", i+1, maxIndexEntries, maxIndexBytes>>20, err)
 		}
 	}
-	out, err := os.OpenFile(filename, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	err = errors.Join(writeImageTar(out, files, layers), out.Close())
-	if err != nil {
-		return errors.Join(err, os.Remove(filename))
-	}
-	return nil
+	return writeImageTar(out, files, layers)
 }
 
 // The fixed charge covers the entry, map slots and temporary link/export indexes.

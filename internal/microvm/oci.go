@@ -65,46 +65,60 @@ func PrepareOCI(ctx context.Context, reference string) (string, error) {
 	return prepareCachedRootFS(ctx, cache, img, digest)
 }
 
-func prepareCachedRootFS(ctx context.Context, cache string, img v1.Image, digest v1.Hash) (string, error) {
-	disk := filepath.Join(cache, "rootfs-v3-"+digest.Algorithm+"-"+digest.Hex+".tar")
-	if info, err := os.Stat(disk); err == nil {
-		if !info.Mode().IsRegular() || info.Size() == 0 || info.Size()%512 != 0 {
-			return "", fmt.Errorf("invalid cached root filesystem %s", disk)
-		}
-		log.Printf("using cached OCI image %s", digest)
-		return disk, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	log.Printf("preparing OCI image %s", digest)
-	work, err := os.MkdirTemp(cache, ".export-")
+func prepareCachedRootFS(ctx context.Context, cache string, img v1.Image, digest v1.Hash) (result string, err error) {
+	name := "rootfs-v3-" + digest.Algorithm + "-" + digest.Hex + ".tar"
+	disk := filepath.Join(cache, name)
+	hit, err := cachedArchive(disk)
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(work)
-	prepared := filepath.Join(work, "rootfs.tar")
-	if err := exportRootFS(img, prepared); err != nil {
-		return "", fmt.Errorf("export OCI root filesystem: %w", err)
-	}
-	if err := os.Chmod(prepared, 0400); err != nil {
+	dir, err := os.Open(cache)
+	if err != nil {
+		if hit && errors.Is(err, os.ErrPermission) {
+			return disk, nil
+		}
 		return "", err
+	}
+	defer dir.Close()
+	stage, err := registerExport(ctx, dir, name, hit)
+	if err != nil {
+		return "", err
+	}
+	if hit {
+		log.Printf("using cached OCI image %s", digest)
+		return disk, nil
+	}
+	defer func() {
+		if releaseErr := stage.release(ctx); releaseErr != nil {
+			result = ""
+			err = errors.Join(err, releaseErr)
+		}
+	}()
+	log.Printf("preparing OCI image %s", digest)
+	if err := stage.write(img); err != nil {
+		return "", fmt.Errorf("export OCI root filesystem: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := os.Link(prepared, disk); err != nil {
-		if !errors.Is(err, os.ErrExist) {
-			return "", err
-		}
-		info, err := os.Stat(disk)
-		if err != nil {
-			return "", err
-		}
-		if !info.Mode().IsRegular() || info.Size() == 0 || info.Size()%512 != 0 {
-			return "", fmt.Errorf("invalid cached root filesystem %s", disk)
-		}
+	if err := stage.publish(); err != nil {
+		return "", err
 	}
 	return disk, nil
+}
+
+func cachedArchive(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxRootFSBytes || info.Size()%512 != 0 {
+		return false, fmt.Errorf("invalid cached root filesystem %s", path)
+	}
+	return true, nil
 }
 
 func cachePath() (string, error) {

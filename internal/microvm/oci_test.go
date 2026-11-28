@@ -21,6 +21,17 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 )
 
+func exportTestRootFS(img v1.Image, path string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(exportRootFS(img, f), f.Close()); err != nil {
+		return errors.Join(err, os.Remove(path))
+	}
+	return nil
+}
+
 type observedLayer struct {
 	v1.Layer
 	onRead func()
@@ -56,15 +67,25 @@ func TestDeletedPayloadUsesNoTemporaryDisk(t *testing.T) {
 	bottom := observedLayer{layer("discarded", strings.Repeat("data", 2048)), func() {
 		reads++
 		entries, err := os.ReadDir(dir)
-		if err != nil || len(entries) != 0 {
-			t.Errorf("deleted payloads should not be staged: %v, %v", entries, err)
+		if err != nil || len(entries) > 1 {
+			t.Fatalf("unexpected export state during indexing: %v %v", entries, err)
+		}
+		for _, entry := range entries {
+			info, err := entry.Info()
+			if err != nil || !stageNamePattern.MatchString(entry.Name()) || info.Size() != 0 {
+				t.Fatal("indexing stored discarded payload bytes", err)
+			}
 		}
 	}}
 	image, err := mutate.AppendLayers(empty.Image, bottom, layer(".wh.discarded", ""))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := exportRootFS(image, filepath.Join(dir, "rootfs.tar")); err != nil {
+	digest, err := image.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepareCachedRootFS(t.Context(), dir, image, digest); err != nil {
 		t.Fatal(err)
 	}
 	if reads != 1 {
@@ -181,7 +202,7 @@ func TestExportRootFSPreservesHardLinksAcrossWhiteouts(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "rootfs.tar")
-	if err := exportRootFS(img, path); err != nil {
+	if err := exportTestRootFS(img, path); err != nil {
 		t.Fatal(err)
 	}
 	file, err := os.Open(path)
@@ -261,7 +282,7 @@ func TestExportRootFSFlattensLayers(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "rootfs.tar")
-	if err := exportRootFS(image, path); err != nil {
+	if err := exportTestRootFS(image, path); err != nil {
 		t.Fatal(err)
 	}
 	file, err := os.Open(path)
@@ -314,7 +335,7 @@ func TestLayerReplacementAndDirectories(t *testing.T) {
 			t.Fatal(err)
 		}
 		dest := filepath.Join(t.TempDir(), "flat")
-		err = exportRootFS(img, dest)
+		err = exportTestRootFS(img, dest)
 		if link != "alias" {
 			if err == nil || !strings.Contains(err.Error(), "layer 2") || !strings.Contains(err.Error(), "tool") {
 				t.Errorf("rejected replacement: %v", err)
@@ -410,7 +431,7 @@ func TestRejectEntryBeneathNonDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := exportRootFS(img, filepath.Join(t.TempDir(), "flat")); err == nil || !strings.Contains(err.Error(), "parent") {
+	if err := exportTestRootFS(img, filepath.Join(t.TempDir(), "flat")); err == nil || !strings.Contains(err.Error(), "parent") {
 		t.Fatalf("inconsistent final tree: %v", err)
 	}
 }

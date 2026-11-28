@@ -93,13 +93,7 @@ func publishHostKey(cache string, generate func(io.Writer) error) ([]byte, error
 		return nil, err
 	}
 	defer lock.Close()
-	for {
-		err = unix.Flock(int(lock.Fd()), unix.LOCK_EX)
-		if err != unix.EINTR {
-			break
-		}
-	}
-	if err != nil {
+	if err := flock(lock, unix.LOCK_EX); err != nil {
 		return nil, fmt.Errorf("lock host key cache: %w", err)
 	}
 	canonical, err := readHostKey(path, false)
@@ -130,7 +124,7 @@ func publishHostKey(cache string, generate func(io.Writer) error) ([]byte, error
 			return nil, err
 		}
 	}
-	if err := publishKeyName(pending, path); err != nil {
+	if err := renameNoReplace(unix.AT_FDCWD, pending, path); err != nil {
 		if !errors.Is(err, os.ErrExist) {
 			return nil, fmt.Errorf("publish SSH host key: %w", err)
 		}
