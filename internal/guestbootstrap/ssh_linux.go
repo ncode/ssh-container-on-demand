@@ -147,8 +147,11 @@ func runTerminal(session server.Session, cmd *exec.Cmd, initial server.Window, w
 		return err
 	}
 	slave.Close()
-	done := make(chan error, 1)
-	go func() { done <- waitSession(session.Context(), cmd, master) }()
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		_, _ = io.Copy(session, master)
+	}()
 	go io.Copy(master, session)
 	go func() {
 		for {
@@ -163,8 +166,16 @@ func runTerminal(session server.Session, cmd *exec.Cmd, initial server.Window, w
 			}
 		}
 	}()
-	_, _ = io.Copy(session, master)
-	return <-done
+	err = waitSession(session.Context(), cmd, master)
+	// A descendant can retain the slave after the direct shell has exited.
+	timer := time.NewTimer(cmd.WaitDelay)
+	defer timer.Stop()
+	select {
+	case <-drained:
+	case <-session.Context().Done():
+	case <-timer.C:
+	}
+	return err
 }
 
 func terminalControl(terminal *os.File, operation func(int) error) error {
@@ -196,9 +207,6 @@ func waitSession(ctx context.Context, cmd *exec.Cmd, terminal *os.File) error {
 			})
 		}
 		_ = unix.Kill(-pid, unix.SIGKILL)
-		if terminal != nil {
-			terminal.Close()
-		}
 	})
 	// Observe exit without releasing the process-group ID until signaling is done.
 	var info unix.Siginfo

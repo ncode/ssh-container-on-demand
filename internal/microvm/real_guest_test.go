@@ -72,6 +72,7 @@ func TestRealGuestSessions(t *testing.T) {
 			}
 			client := svc.connect(t)
 			checkRealGuest(t, client)
+			checkTerminalDrain(t, client)
 			if mode.disk == 0 {
 				space, err := realGuestCommand(client, "stat -f -c '%S %b' .")
 				var block, count uint64
