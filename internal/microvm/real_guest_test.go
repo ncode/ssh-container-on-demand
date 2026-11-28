@@ -366,14 +366,8 @@ func testRAMCapacity(t *testing.T, ctx context.Context, binary, kernel, fixture 
 
 func buildIncompletePackage(t *testing.T, ctx context.Context, dir string) string {
 	t.Helper()
-	asset, err := filepath.Abs("assets/guest-bootstrap")
-	if err != nil {
-		t.Fatal(err)
-	}
-	overlay := filepath.Join(dir, "overlay.json")
-	writeFixtureJSON(t, overlay, map[string]any{"Replace": map[string]string{asset: ""}})
 	binary := filepath.Join(dir, "missing-bootstrap")
-	cmd := exec.CommandContext(ctx, "go", "build", "-overlay", overlay, "-o", binary, ".")
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", binary, ".")
 	cmd.Dir = "../.."
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build negative control: %s: %v", out, err)

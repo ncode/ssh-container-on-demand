@@ -117,6 +117,8 @@ The Linux backend attaches the cached OCI archive read-only, creates private ext
 
 The [current specifications](openspec/specs/) describe shipped behavior. Each [proposed change](openspec/changes/) includes its rationale, design, acceptance scenarios, and implementation checklist. From the repository root, run `openspec list` to see pending work, `openspec show <change-name>` to read a proposal, and `openspec validate --all --strict` to check the specifications.
 
+Concurrent release builds can share a checkout when each invocation selects its own output, for example `make build GOOS=linux GOARCH=amd64 BINARY=service-amd64` and `make build GOOS=linux GOARCH=arm64 BINARY=service-arm64`. Each invocation embeds a private guest input. Run `make test-packages` with Python 3 to verify the actual bytes of overlapping Linux packages. The standalone `make guest-bootstrap` target still writes the guest program to `internal/microvm/assets/guest-bootstrap`.
+
 Run the real-VM smoke test on Apple silicon or Linux KVM with a compatible guest kernel and an Alpine image for the host architecture. Use an image digest to repeat a run with exactly the same base filesystem. The test serves its fixture by digest from a temporary loopback registry and launches the built executable through `serve` with a private cache and fresh SSH keys. It checks ownership, nested terminals and process cleanup in both storage modes. An isolated build missing its embedded bootstrap must fail during startup.
 
 ```sh

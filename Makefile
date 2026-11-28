@@ -2,22 +2,35 @@ BINARY ?= ssh-container-on-demand
 GOOS ?= $(shell go env GOOS)
 GOARCH ?= $(shell go env GOARCH)
 
-.PHONY: build guest-bootstrap test-vm
+GUEST_BINARY ?= internal/microvm/assets/guest-bootstrap
+
+.PHONY: build guest-bootstrap test-vm test-packages
 ifeq ($(GOOS),darwin)
-build: guest-bootstrap
-	SDKROOT="$$(xcrun --sdk macosx --show-sdk-path)" && \
-	SDKROOT="$$SDKROOT" CGO_ENABLED=1 go build -o "$(BINARY)" .
+HOST_ENV = CGO_ENABLED=1 SDKROOT="$$(xcrun --sdk macosx --show-sdk-path)"
+else
+HOST_ENV = CGO_ENABLED=0
+endif
+
+ifneq ($(filter $(GOOS),darwin linux),)
+build:
+	@set -eu; stage=$$(mktemp -d .guest-build.XXXXXXXX); \
+	trap 'rm -rf "$$stage"' 0; trap 'exit 1' HUP INT TERM; \
+	$(MAKE) guest-bootstrap GUEST_BINARY="$$stage/guest-bootstrap"; \
+	printf '{"Replace":{"internal/microvm/assets/bootstrap":"%s/guest-bootstrap"}}\n' "$$stage" > "$$stage/overlay.json"; \
+	$(HOST_ENV) GOOS="$(GOOS)" GOARCH="$(GOARCH)" go build -overlay "$$stage/overlay.json" -o "$(BINARY)" .
+ifeq ($(GOOS),darwin)
 	codesign --force --sign - --entitlements virtualization.entitlements "$(BINARY)"
-else ifeq ($(GOOS),linux)
-build: guest-bootstrap
-	GOOS=linux GOARCH="$(GOARCH)" CGO_ENABLED=0 go build -o "$(BINARY)" .
+endif
 else
 build:
 	go build -o "$(BINARY)" .
 endif
 
 guest-bootstrap:
-	GOOS=linux GOARCH="$(GOARCH)" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o internal/microvm/assets/guest-bootstrap ./internal/guestbootstrap
+	GOOS=linux GOARCH="$(GOARCH)" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$(GUEST_BINARY)" ./internal/guestbootstrap
+
+test-packages:
+	python3 scripts/test-packages.py
 
 test-vm:
 	@test "$(GOOS)" = darwin || test "$(GOOS)" = linux || { echo 'test-vm requires a supported macOS or Linux host' >&2; exit 1; }

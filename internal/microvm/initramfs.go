@@ -6,7 +6,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
-	"embed"
+	_ "embed"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -20,8 +20,8 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-//go:embed assets
-var initAssets embed.FS
+//go:embed assets/bootstrap
+var bootstrap []byte
 
 func PrepareInitramfs(keyPath string, account guestconfig.Account) (*os.File, error) {
 	if keyPath == "" {
@@ -35,8 +35,7 @@ func PrepareInitramfs(keyPath string, account guestconfig.Account) (*os.File, er
 	if err != nil || len(options) != 0 || len(bytes.TrimSpace(rest)) != 0 {
 		return nil, errors.New("microvm.ssh_public_key must contain one OpenSSH public key without options")
 	}
-	bootstrap, err := initAssets.ReadFile("assets/guest-bootstrap")
-	if err != nil {
+	if len(bootstrap) == 0 {
 		return nil, errors.New("guest bootstrap is not embedded; build the service with make")
 	}
 	cache, err := cachePath()
