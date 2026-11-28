@@ -10,3 +10,5 @@
 - [x] 2.3 Run platform resource tests and document cgroup visibility, failure diagnostics and the distinction between a per-VM ceiling and runtime headroom.
 
 Verified v1 and v2 fixtures, Linux KVM admission in a disposable cgroup, and the Apple silicon race suite. Both root modes rejected automatic and explicit allocations above a 448 MiB ancestor. A 769 MiB exact fit started, a drop to 768 MiB rejected its worker before hypervisor invocation, and restoring capacity allowed a pinned login in the same slot.
+
+A kernel-filesystem fixture also verified physical-RAM admission when cgroup support is compiled out and failure when a cgroup-capable kernel lacks readable process membership.

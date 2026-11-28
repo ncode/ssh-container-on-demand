@@ -56,3 +56,15 @@ func (f denyLimit) Open(name string) (fs.File, error) {
 	}
 	return f.FS.Open(name)
 }
+
+func TestKernelWithoutCgroupSupport(t *testing.T) {
+	f := fstest.MapFS{"proc/filesystems": {Data: []byte("nodev\tproc\n\text4\n")}}
+	got, source, err := cgroupMemory(f, 8<<20)
+	if err != nil || got != 8<<20 || source != "physical RAM" {
+		t.Fatalf("kernel without cgroups: %d %s %v", got, source, err)
+	}
+	f["proc/filesystems"] = &fstest.MapFile{Data: []byte("nodev\tproc\nnodev\tcgroup2\n")}
+	if _, _, err := cgroupMemory(f, 8<<20); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing membership on cgroup kernel: %v", err)
+	}
+}

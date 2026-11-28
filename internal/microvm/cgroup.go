@@ -17,6 +17,17 @@ func cgroupMemory(root fs.FS, physical uint64) (uint64, string, error) {
 		return strings.TrimSpace(string(data)), err
 	}
 	groups, err := read("proc/self/cgroup")
+	if errors.Is(err, fs.ErrNotExist) {
+		// Kernels built without cgroups omit both the membership file and the filesystem types.
+		formats, readErr := read("proc/filesystems")
+		if readErr != nil {
+			return 0, "", readErr
+		}
+		types := strings.Fields(formats)
+		if slices.Contains(types, "proc") && !slices.Contains(types, "cgroup") && !slices.Contains(types, "cgroup2") {
+			return physical, "physical RAM", nil
+		}
+	}
 	if err != nil {
 		return 0, "", err
 	}
