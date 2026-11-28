@@ -91,7 +91,7 @@ func init() {
 			if err != nil {
 				return err
 			}
-			initrd, err := microvm.PrepareInitramfs(viper.GetString("microvm.ssh_public_key"), account)
+			initrd, err := microvm.PrepareInitramfs(ctx, viper.GetString("microvm.ssh_public_key"), account)
 			if err != nil {
 				return err
 			}

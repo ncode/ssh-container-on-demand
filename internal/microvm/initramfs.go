@@ -4,6 +4,7 @@ package microvm
 
 import (
 	"bytes"
+	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -19,7 +20,7 @@ import (
 //go:embed assets/bootstrap
 var bootstrap []byte
 
-func PrepareInitramfs(keyPath string, account guestconfig.Account) (*os.File, error) {
+func PrepareInitramfs(ctx context.Context, keyPath string, account guestconfig.Account) (*os.File, error) {
 	if keyPath == "" {
 		return nil, errors.New("set microvm.ssh_public_key to an OpenSSH public key file")
 	}
@@ -38,7 +39,7 @@ func PrepareInitramfs(keyPath string, account guestconfig.Account) (*os.File, er
 	if err != nil {
 		return nil, err
 	}
-	hostKey, err := stableHostKey(cache)
+	hostKey, err := stableHostKey(ctx, cache)
 	if err != nil {
 		return nil, err
 	}

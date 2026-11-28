@@ -4,12 +4,15 @@ package microvm
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -31,7 +34,7 @@ func TestHostKeyPublisherProcess(t *testing.T) {
 		time.Sleep(time.Minute)
 		t.Fatal("publisher timeout")
 	}
-	_, err := publishHostKey(os.Getenv("SSHVM_KEY_CACHE"), func(w io.Writer) error {
+	_, err := publishHostKey(t.Context(), os.Getenv("SSHVM_KEY_CACHE"), func(w io.Writer) error {
 		if phase == "partial" {
 			if _, err := io.WriteString(w, "unfinished"); err != nil {
 				return err
@@ -104,7 +107,7 @@ func TestHostKeyRecovery(t *testing.T) {
 			}
 			results := make(chan result, 4)
 			for range cap(results) {
-				go func() { key, err := stableHostKey(dir); results <- result{key, err} }()
+				go func() { key, err := stableHostKey(t.Context(), dir); results <- result{key, err} }()
 			}
 			if err := cmd.Process.Kill(); err != nil {
 				t.Fatal(err)
@@ -135,14 +138,14 @@ func TestHostKeyRecovery(t *testing.T) {
 func TestHostKeyUnexpectedEntriesAndRotation(t *testing.T) {
 	dir := t.TempDir()
 	canonical, pending := filepath.Join(dir, canonicalKey), filepath.Join(dir, pendingKey)
-	original, err := stableHostKey(dir)
+	original, err := stableHostKey(t.Context(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(canonical, pending); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stableHostKey(dir); err == nil {
+	if _, err := stableHostKey(t.Context(), dir); err == nil {
 		t.Fatal("accepted pending symlink")
 	}
 	if err := os.Remove(pending); err != nil {
@@ -151,7 +154,7 @@ func TestHostKeyUnexpectedEntriesAndRotation(t *testing.T) {
 	if err := os.Link(canonical, pending); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stableHostKey(dir); err == nil {
+	if _, err := stableHostKey(t.Context(), dir); err == nil {
 		t.Fatal("accepted pending hardlink")
 	}
 	if err := os.Remove(pending); err != nil {
@@ -167,7 +170,7 @@ func TestHostKeyUnexpectedEntriesAndRotation(t *testing.T) {
 	if err := os.WriteFile(canonical, []byte("invalid"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stableHostKey(dir); err == nil {
+	if _, err := stableHostKey(t.Context(), dir); err == nil {
 		t.Fatal("invalid canonical key replaced")
 	}
 	if err := os.WriteFile(canonical, replacement.Bytes(), 0600); err != nil {
@@ -177,7 +180,7 @@ func TestHostKeyUnexpectedEntriesAndRotation(t *testing.T) {
 	if err := os.WriteFile(other, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	got, err := stableHostKey(dir)
+	got, err := stableHostKey(t.Context(), dir)
 	if err != nil || !bytes.Equal(got, replacement.Bytes()) {
 		t.Fatal("rotation lost", err)
 	}
@@ -190,13 +193,13 @@ func TestHostKeyUnexpectedEntriesAndRotation(t *testing.T) {
 	if err := os.Remove(canonical); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := publishHostKey(dir, func(io.Writer) error { return io.ErrShortWrite }); !errors.Is(err, io.ErrShortWrite) {
+	if _, err := publishHostKey(t.Context(), dir, func(io.Writer) error { return io.ErrShortWrite }); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(canonical); !os.IsNotExist(err) {
 		t.Fatal("published failed write")
 	}
-	if _, err := publishHostKey(dir, func(w io.Writer) error { return w.(*os.File).Close() }); !errors.Is(err, os.ErrClosed) {
+	if _, err := publishHostKey(t.Context(), dir, func(w io.Writer) error { return w.(*os.File).Close() }); !errors.Is(err, os.ErrClosed) {
 		t.Fatal("candidate close error", err)
 	}
 	if _, err := os.Lstat(pending); !os.IsNotExist(err) {
@@ -205,13 +208,13 @@ func TestHostKeyUnexpectedEntriesAndRotation(t *testing.T) {
 	if err := os.Mkdir(canonical, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stableHostKey(dir); err == nil {
+	if _, err := stableHostKey(t.Context(), dir); err == nil {
 		t.Fatal("accepted canonical directory")
 	}
 	if err := os.Remove(canonical); err != nil {
 		t.Fatal(err)
 	}
-	got, err = publishHostKey(dir, func(w io.Writer) error {
+	got, err = publishHostKey(t.Context(), dir, func(w io.Writer) error {
 		if err := os.WriteFile(canonical, replacement.Bytes(), 0600); err != nil {
 			return err
 		}
@@ -292,7 +295,7 @@ func TestReadOnlyHostKey(t *testing.T) {
 			}
 			t.Cleanup(func() { os.Chmod(dir, 0700) })
 			before := cacheSnapshot(t, dir)
-			got, err := stableHostKey(dir)
+			got, err := stableHostKey(t.Context(), dir)
 			if tc == "no-lock" || tc == "read-only-lock" {
 				if err != nil || !bytes.Equal(got, key.Bytes()) {
 					t.Fatalf("canonical key reuse: %v", err)
@@ -307,7 +310,7 @@ func TestReadOnlyHostKey(t *testing.T) {
 				if err := os.Chmod(dir, 0700); err != nil {
 					t.Fatal(err)
 				}
-				recovered, err := stableHostKey(dir)
+				recovered, err := stableHostKey(t.Context(), dir)
 				if err != nil || !bytes.Equal(recovered, key.Bytes()) {
 					t.Fatalf("recover after restoring write access: %v", err)
 				}
@@ -336,7 +339,156 @@ func TestHostKeyPendingMetadataError(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, canonicalKey), key.Bytes(), 0400); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stableHostKey(dir); !errors.Is(err, syscall.ENAMETOOLONG) {
+	if _, err := stableHostKey(t.Context(), dir); !errors.Is(err, syscall.ENAMETOOLONG) {
 		t.Fatalf("pending metadata error: %v", err)
+	}
+}
+
+func testCancelIdentityLock(t *testing.T, ctx context.Context, binary, kernel, image string) {
+	for _, phase := range []string{"cold", "pending"} {
+		t.Run(phase, func(t *testing.T) {
+			home := t.TempDir()
+			first, err := launchService(t, ctx, binary, kernel, image, home, 0, 768, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cache := fixtureHostCache(home)
+			path := filepath.Join(cache, canonicalKey)
+			key, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lockPath := filepath.Join(cache, ".host-key.lock")
+			holder, err := os.Open(lockPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer holder.Close()
+			if err := flock(holder, unix.LOCK_EX); err != nil {
+				t.Fatal(err)
+			}
+			if phase == "pending" {
+				err = os.Rename(path, filepath.Join(cache, pendingKey))
+			} else {
+				err = os.Remove(path)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := cacheSnapshot(t, cache)
+			var logs bytes.Buffer
+			waiter := exec.CommandContext(ctx, binary, first.cmd.Args[1:]...)
+			waiter.Env, waiter.Stderr = first.cmd.Env, &logs
+			if err := waiter.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() { waiter.Wait(); close(done) }()
+			defer func() { waiter.Process.Kill(); <-done }()
+			// Observe the waiter's descriptor while our independent holder still owns the lock.
+			for deadline := time.Now().Add(5 * time.Second); ; {
+				if processHasLockFile(t, waiter.Process.Pid, lockPath) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("startup never opened the contended identity lock")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if err := waiter.Process.Signal(syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("cancelled startup still waiting for the identity lock")
+			}
+			if !strings.Contains(logs.String(), "context canceled") || strings.Contains(logs.String(), "listening for SSH") {
+				t.Fatal("startup did not exit through lock cancellation")
+			}
+			if !maps.Equal(before, cacheSnapshot(t, cache)) {
+				t.Fatal("cancelled waiter changed the cache")
+			}
+			observer, err := os.Open(lockPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = flock(observer, unix.LOCK_EX|unix.LOCK_NB)
+			observer.Close()
+			if !errors.Is(err, unix.EWOULDBLOCK) {
+				t.Fatalf("publisher lost its lock: %v", err)
+			}
+			if phase == "cold" {
+				if err := os.WriteFile(path, key, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := flock(holder, unix.LOCK_UN); err != nil {
+				t.Fatal(err)
+			}
+			next, err := launchService(t, ctx, binary, kernel, image, home, 0, 768, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next.sshConfig.HostKeyCallback = first.sshConfig.HostKeyCallback
+			next.connect(t)
+		})
+	}
+}
+
+func processHasLockFile(t *testing.T, pid int, path string) bool {
+	t.Helper()
+	if runtime.GOOS == "darwin" {
+		err := exec.CommandContext(t.Context(), "lsof", "-nP", "-a", "-p", strconv.Itoa(pid), "--", path).Run()
+		var exit *exec.ExitError
+		if err != nil && !(errors.As(err, &exit) && exit.ExitCode() == 1) {
+			t.Fatal(err)
+		}
+		return err == nil
+	}
+	dir := filepath.Join("/proc", strconv.Itoa(pid), "fd")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if name, _ := os.Readlink(filepath.Join(dir, entry.Name())); name == path {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCancelledHostKeyPublication(t *testing.T) {
+	dir := t.TempDir()
+	lock, err := privateKeyFile(filepath.Join(dir, ".host-key.lock"), os.O_CREATE|os.O_RDWR, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := flock(lock, unix.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	before := cacheSnapshot(t, dir)
+	done := make(chan error, 1)
+	go func() {
+		_, err := stableHostKey(ctx, dir)
+		done <- err
+	}()
+	cancel()
+	if err := flock(lock, unix.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled waiter: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled waiter failed to exit")
+	}
+	if !maps.Equal(before, cacheSnapshot(t, dir)) {
+		t.Fatal("cancelled waiter published a key")
 	}
 }

@@ -38,18 +38,18 @@ func TestKernelPath(t *testing.T) {
 
 func TestStableHostKey(t *testing.T) {
 	dir := t.TempDir()
-	first, err := stableHostKey(dir)
+	first, err := stableHostKey(t.Context(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := stableHostKey(dir)
+	second, err := stableHostKey(t.Context(), dir)
 	if err != nil || !bytes.Equal(first, second) {
 		t.Fatalf("host key was not reused: %v", err)
 	}
 	if err := os.Chmod(filepath.Join(dir, "ssh_host_ed25519_key"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stableHostKey(dir); err == nil {
+	if _, err := stableHostKey(t.Context(), dir); err == nil {
 		t.Fatal("accepted a non-private host key")
 	}
 }

@@ -92,6 +92,7 @@ func TestRealGuestSessions(t *testing.T) {
 			}
 		})
 	}
+	t.Run("cancel-identity-lock", func(t *testing.T) { testCancelIdentityLock(t, ctx, binary, kernel, fixture) })
 	t.Run("read-only-identity", func(t *testing.T) { testReadOnlyIdentity(t, ctx, binary, kernel, fixture) })
 	for _, interruption := range []string{"disconnect-capacity", "worker-loss"} {
 		t.Run(interruption, func(t *testing.T) {
@@ -570,7 +571,7 @@ func launchService(t *testing.T, ctx context.Context, binary, kernel, image, hom
 		t.Fatal(err)
 	}
 	signer := func(dir string) ssh.Signer {
-		b, err := stableHostKey(dir)
+		b, err := stableHostKey(t.Context(), dir)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -3,6 +3,7 @@
 package microvm
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
@@ -69,7 +70,7 @@ func generateHostKey(w io.Writer) error {
 	return pem.Encode(w, block)
 }
 
-func stableHostKey(cache string) ([]byte, error) {
+func stableHostKey(ctx context.Context, cache string) ([]byte, error) {
 	key, err := readHostKey(filepath.Join(cache, canonicalKey), false)
 	if err == nil {
 		_, err = os.Lstat(filepath.Join(cache, pendingKey))
@@ -83,18 +84,25 @@ func stableHostKey(cache string) ([]byte, error) {
 		return nil, err
 	}
 	// Creation and pending recovery must observe the winner under the lock.
-	return publishHostKey(cache, generateHostKey)
+	return publishHostKey(ctx, cache, generateHostKey)
 }
 
-func publishHostKey(cache string, generate func(io.Writer) error) ([]byte, error) {
+func publishHostKey(ctx context.Context, cache string, generate func(io.Writer) error) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	path, pending := filepath.Join(cache, canonicalKey), filepath.Join(cache, pendingKey)
 	lock, err := privateKeyFile(filepath.Join(cache, ".host-key.lock"), os.O_CREATE|os.O_RDWR, true)
 	if err != nil {
 		return nil, err
 	}
 	defer lock.Close()
-	if err := flock(lock, unix.LOCK_EX); err != nil {
+	if err := lockCache(ctx, lock); err != nil {
 		return nil, fmt.Errorf("lock host key cache: %w", err)
+	}
+	// Acquisition and cancellation can race. Mutate only after this check.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	canonical, err := readHostKey(path, false)
 	if err != nil && !os.IsNotExist(err) {
