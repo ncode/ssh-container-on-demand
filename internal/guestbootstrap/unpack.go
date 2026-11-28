@@ -21,10 +21,94 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
+	"math"
 	"os"
 	"path"
+	"slices"
 	"sort"
 )
+
+type directoryMetadata struct {
+	uid, gid int
+	mode     os.FileMode
+}
+
+// finalizeRootFS runs after the unprivileged extractor exits and before SSH starts.
+func finalizeRootFS(src io.Reader, dir string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	reader := tar.NewReader(src)
+	dirs := make(map[string]directoryMetadata)
+	for {
+		header, err := reader.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		name := path.Clean(header.Name)
+		if name == "." && header.Typeflag == tar.TypeDir {
+			continue
+		}
+		if name == "." || !fs.ValidPath(name) {
+			return fmt.Errorf("invalid tar path %q", header.Name)
+		}
+		for parent := path.Dir(name); parent != "."; parent = path.Dir(parent) {
+			if _, exists := dirs[parent]; exists {
+				break
+			}
+			dirs[parent] = directoryMetadata{mode: 0755}
+		}
+		if header.Uid < 0 || header.Gid < 0 || uint64(header.Uid) >= math.MaxUint32 || uint64(header.Gid) >= math.MaxUint32 {
+			return fmt.Errorf("invalid numeric ownership for %q", name)
+		}
+		mode := os.FileMode(header.Mode) & os.ModePerm
+		switch header.Typeflag {
+		case tar.TypeDir:
+			if header.Mode&01000 != 0 {
+				mode |= os.ModeSticky
+			}
+			dirs[name] = directoryMetadata{uid: header.Uid, gid: header.Gid, mode: mode}
+		case tar.TypeReg, tar.TypeRegA, tar.TypeSymlink:
+			if err := root.Lchown(name, header.Uid, header.Gid); err != nil {
+				return fmt.Errorf("restore ownership for %q: %w", name, err)
+			}
+			if header.Typeflag != tar.TypeSymlink {
+				if err := root.Chmod(name, mode); err != nil {
+					return fmt.Errorf("restore mode for %q: %w", name, err)
+				}
+			}
+		case tar.TypeLink:
+			// The data-bearing entry owns the metadata for the shared inode.
+		default:
+			return fmt.Errorf("unsupported OCI tar entry type %d for %q", header.Typeflag, name)
+		}
+	}
+	names := slices.Collect(maps.Keys(dirs))
+	sort.Slice(names, func(i, j int) bool { return len(names[i]) > len(names[j]) })
+	for _, name := range names {
+		info, err := root.Lstat(name)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("guest path %q must be a directory", name)
+		}
+		metadata := dirs[name]
+		if err := root.Lchown(name, metadata.uid, metadata.gid); err != nil {
+			return fmt.Errorf("restore directory ownership for %q: %w", name, err)
+		}
+		if err := root.Chmod(name, metadata.mode); err != nil {
+			return fmt.Errorf("restore directory mode for %q: %w", name, err)
+		}
+	}
+	return nil
+}
 
 type hardLink struct {
 	name, target string

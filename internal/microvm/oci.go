@@ -1,4 +1,4 @@
-//go:build cgo
+//go:build linux || (darwin && cgo)
 
 /*
 Copyright © 2020 Juliano Martinez <juliano@martinez.io>
@@ -19,18 +19,19 @@ package microvm
 
 import (
 	"context"
+	"debug/elf"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
 
@@ -42,7 +43,7 @@ func PrepareOCI(ctx context.Context, reference string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("microvm.image: %w", err)
 	}
-	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain), remote.WithPlatform(v1.Platform{OS: "linux", Architecture: "arm64"}))
+	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain), remote.WithPlatform(v1.Platform{OS: "linux", Architecture: runtime.GOARCH}))
 	if err != nil {
 		return "", fmt.Errorf("resolve OCI image: %w", err)
 	}
@@ -50,8 +51,8 @@ func PrepareOCI(ctx context.Context, reference string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read OCI image config: %w", err)
 	}
-	if imageConfig.OS != "linux" || imageConfig.Architecture != "arm64" {
-		return "", fmt.Errorf("microvm.image must target linux/arm64, got %s/%s", imageConfig.OS, imageConfig.Architecture)
+	if imageConfig.OS != "linux" || imageConfig.Architecture != runtime.GOARCH {
+		return "", fmt.Errorf("microvm.image must target linux/%s, got %s/%s", runtime.GOARCH, imageConfig.OS, imageConfig.Architecture)
 	}
 	digest, err := img.Digest()
 	if err != nil {
@@ -61,7 +62,11 @@ func PrepareOCI(ctx context.Context, reference string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	disk := filepath.Join(cache, "rootfs-"+digest.Hex+".tar")
+	return prepareCachedRootFS(cache, img, digest)
+}
+
+func prepareCachedRootFS(cache string, img v1.Image, digest v1.Hash) (string, error) {
+	disk := filepath.Join(cache, "rootfs-v2-"+digest.Algorithm+"-"+digest.Hex+".tar")
 	if info, err := os.Stat(disk); err == nil {
 		if !info.Mode().IsRegular() || info.Size() == 0 || info.Size()%512 != 0 {
 			return "", fmt.Errorf("invalid cached root filesystem %s", disk)
@@ -108,10 +113,15 @@ func cachePath() (string, error) {
 	return dir, os.MkdirAll(dir, 0700)
 }
 
-// KernelPath validates an uncompressed ARM64 Linux Image.
+// KernelPath validates the kernel format for the current host.
 func KernelPath(path string) (string, error) {
+	format := "an uncompressed ARM64 Linux Image"
+	x86 := runtime.GOOS == "linux" && runtime.GOARCH == "amd64"
+	if x86 {
+		format = "an x86-64 Linux ELF kernel built with PVH support"
+	}
 	if path == "" {
-		return "", errors.New("set microvm.kernel.path to an uncompressed ARM64 Linux Image")
+		return "", fmt.Errorf("set microvm.kernel.path to %s", format)
 	}
 	path, err := filepath.Abs(path)
 	if err != nil {
@@ -122,36 +132,23 @@ func KernelPath(path string) (string, error) {
 		return "", fmt.Errorf("microvm.kernel.path: %w", err)
 	}
 	if !info.Mode().IsRegular() {
-		return "", errors.New("microvm.kernel.path is not an uncompressed ARM64 Linux Image")
+		return "", fmt.Errorf("microvm.kernel.path must be %s", format)
 	}
 	file, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer file.Close()
+	if x86 {
+		binary, err := elf.NewFile(file)
+		if err != nil || binary.Class != elf.ELFCLASS64 || binary.Machine != elf.EM_X86_64 {
+			return "", fmt.Errorf("microvm.kernel.path must be %s", format)
+		}
+		return path, nil
+	}
 	var header [64]byte
 	if _, err := io.ReadFull(file, header[:]); err != nil || string(header[56:60]) != "ARM\x64" {
-		return "", errors.New("microvm.kernel.path is not an uncompressed ARM64 Linux Image")
+		return "", fmt.Errorf("microvm.kernel.path must be %s", format)
 	}
 	return path, nil
-}
-func exportRootFS(img v1.Image, path string) error {
-	out, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-	reader := mutate.Extract(img)
-	defer reader.Close()
-	n, err := io.Copy(out, io.LimitReader(reader, maxRootFSBytes+1))
-	if err != nil {
-		return err
-	}
-	if n > maxRootFSBytes {
-		return errors.New("OCI root filesystem exceeds 1 GiB")
-	}
-	if err := out.Truncate((n + 511) / 512 * 512); err != nil {
-		return err
-	}
-	return out.Close()
 }

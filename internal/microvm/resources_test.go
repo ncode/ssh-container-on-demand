@@ -1,0 +1,89 @@
+//go:build linux || (darwin && cgo)
+
+package microvm
+
+import (
+	"archive/tar"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestPlanExt4WithManyFiles(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "image.tar")
+	out, err := os.Create(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := tar.NewWriter(out)
+	const files = 21000
+	for i := range files {
+		if err := writer.WriteHeader(&tar.Header{
+			Name: fmt.Sprintf("files/%06d", i), Mode: 0644, Size: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writer.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := planRootDisk(filename, 160)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk := filepath.Join(t.TempDir(), "disk.ext4")
+	if err := createRootDisk(disk, 160*mib, plan.inodes); err != nil {
+		t.Fatal(err)
+	}
+	blocks, inodes, err := rootDiskCapacity(disk)
+	if err != nil || inodes <= files || blocks < plan.blocks {
+		t.Fatalf("formatted disk has %d free blocks and %d free inodes: %v", blocks, inodes, err)
+	}
+	if err := (rootDiskPlan{inodes: plan.inodes, blocks: math.MaxUint32}).validate(160); err == nil ||
+		!strings.Contains(err.Error(), "microvm.disk_size_mib") {
+		t.Fatalf("expected capacity error for insufficient disk, got %v", err)
+	}
+}
+
+func TestResolveResources(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		resources Resources
+		rootfs    uint64
+		memory    uint64
+		wantError bool
+	}{
+		{"small RAM root", Resources{CPUs: 1}, 1 << 20, 512, false},
+		{"large RAM root", Resources{CPUs: 1}, 255 << 20, 766, false},
+		{"disk root", Resources{CPUs: 1, DiskSizeMiB: 512}, 255 << 20, 512, false},
+		{"explicit memory", Resources{CPUs: 1, MemoryMiB: 768}, 1 << 20, 768, false},
+		{"zero CPUs", Resources{}, 1 << 20, 0, true},
+		{"insufficient memory", Resources{CPUs: 1, MemoryMiB: 512}, 255 << 20, 0, true},
+		{"insufficient disk", Resources{CPUs: 1, DiskSizeMiB: 128}, 255 << 20, 0, true},
+		{"disk above limit", Resources{CPUs: 1, DiskSizeMiB: 65537}, 1 << 20, 0, true},
+		{"oversize memory", Resources{CPUs: 1, MemoryMiB: math.MaxUint64}, 1 << 20, 0, true},
+		{"oversize CPUs", Resources{CPUs: math.MaxUint64}, 1 << 20, 0, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := test.resources.resolve(test.rootfs)
+			if test.wantError {
+				if err == nil {
+					t.Fatalf("accepted %+v", test.resources)
+				}
+				return
+			}
+			if err != nil || got.MemoryMiB != test.memory {
+				t.Fatalf("resolved = %+v, error = %v; want memory %d", got, err, test.memory)
+			}
+		})
+	}
+}

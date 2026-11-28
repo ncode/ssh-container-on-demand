@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"syscall"
+	"time"
 
 	"github.com/creack/pty"
 	server "github.com/gliderlabs/ssh"
@@ -44,8 +46,26 @@ func serveSSH(account guestconfig.Account) error {
 			return ctx.User() == account.Username && server.KeysEqual(key, provided)
 		},
 		Handler: func(session server.Session) { serveSession(session, account) },
+		ChannelHandlers: map[string]server.ChannelHandler{
+			"session": handleSessionChannel,
+		},
 	}
+	limitSSHAuthentication(srv, 30*time.Second)
 	return srv.Serve(listener)
+}
+
+type sessionContext struct {
+	server.Context
+	lifetime context.Context
+}
+
+func (c sessionContext) Done() <-chan struct{} { return c.lifetime.Done() }
+func (c sessionContext) Err() error            { return c.lifetime.Err() }
+
+func handleSessionChannel(srv *server.Server, conn *ssh.ServerConn, channel ssh.NewChannel, parent server.Context) {
+	lifetime, cancel := context.WithCancel(parent)
+	defer cancel()
+	server.DefaultSessionHandler(srv, conn, channel, sessionContext{Context: parent, lifetime: lifetime})
 }
 
 func serveSession(session server.Session, account guestconfig.Account) {
@@ -53,48 +73,34 @@ func serveSession(session server.Session, account guestconfig.Account) {
 	if command := session.RawCommand(); command != "" {
 		args = []string{"-c", command}
 	}
-	cmd := exec.CommandContext(session.Context(), "/bin/sh", args...)
+	cmd := exec.Command("/bin/sh", args...)
 	cmd.Dir = account.Home()
 	cmd.Env = []string{"HOME=" + cmd.Dir, "USER=" + account.Username, "LOGNAME=" + account.Username, "PATH=/usr/local/bin:/usr/bin:/bin"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Chroot:     guestRoot,
 		Credential: &syscall.Credential{Uid: uint32(account.UID), Gid: uint32(account.UID)},
+		Setsid:     true,
 	}
+	cmd.WaitDelay = time.Second
 	term, windows, hasPTY := session.Pty()
 	var err error
 	if hasPTY {
 		cmd.Env = append(cmd.Env, "TERM="+term.Term)
-		var file *os.File
-		file, err = pty.StartWithSize(cmd, windowSize(term.Window))
-		if err == nil {
-			defer file.Close()
-			go io.Copy(file, session)
-			go func() {
-				for {
-					select {
-					case window, ok := <-windows:
-						if !ok {
-							return
-						}
-						_ = pty.Setsize(file, windowSize(window))
-					case <-session.Context().Done():
-						return
-					}
-				}
-			}()
-			_, _ = io.Copy(session, file)
-			err = cmd.Wait()
-		}
+		err = runTerminal(session, cmd, term.Window, windows)
 	} else {
 		cmd.Stdout, cmd.Stderr = session, session.Stderr()
 		var input io.WriteCloser
 		input, err = cmd.StdinPipe()
 		if err == nil {
-			go func() {
-				_, _ = io.Copy(input, session)
-				input.Close()
-			}()
-			err = cmd.Run()
+			defer input.Close()
+			err = cmd.Start()
+			if err == nil {
+				go func() {
+					_, _ = io.Copy(input, session)
+					input.Close()
+				}()
+				err = waitSession(session.Context(), cmd, nil)
+			}
 		}
 	}
 	if err == nil {
@@ -110,7 +116,98 @@ func serveSession(session server.Session, account guestconfig.Account) {
 	_ = session.Exit(1)
 }
 
-func windowSize(window server.Window) *pty.Winsize {
+func runTerminal(session server.Session, cmd *exec.Cmd, initial server.Window, windows <-chan server.Window) error {
+	master, slave, err := pty.Open()
+	if err != nil {
+		return err
+	}
+	defer master.Close()
+	defer slave.Close()
+	// pty.Open uses File.Fd during setup, which leaves the master blocking.
+	// Restore nonblocking mode so closing it wakes both copy directions.
+	if err := terminalControl(master, func(fd int) error { return unix.SetNonblock(fd, true) }); err != nil {
+		return err
+	}
+	resize := func(window server.Window) error {
+		return terminalControl(master, func(fd int) error {
+			return unix.IoctlSetWinsize(fd, unix.TIOCSWINSZ, windowSize(window))
+		})
+	}
+	if err := resize(initial); err != nil {
+		return err
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
+	cmd.SysProcAttr.Setctty = true
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	slave.Close()
+	done := make(chan error, 1)
+	go func() { done <- waitSession(session.Context(), cmd, master) }()
+	go io.Copy(master, session)
+	go func() {
+		for {
+			select {
+			case window, ok := <-windows:
+				if !ok {
+					return
+				}
+				_ = resize(window)
+			case <-session.Context().Done():
+				return
+			}
+		}
+	}()
+	_, _ = io.Copy(session, master)
+	return <-done
+}
+
+func terminalControl(terminal *os.File, operation func(int) error) error {
+	raw, err := terminal.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var ioctlErr error
+	if err := raw.Control(func(fd uintptr) { ioctlErr = operation(int(fd)) }); err != nil {
+		return err
+	}
+	return ioctlErr
+}
+
+func waitSession(ctx context.Context, cmd *exec.Cmd, terminal *os.File) error {
+	pid := cmd.Process.Pid
+	stopped := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(stopped)
+		if terminal != nil {
+			_ = terminalControl(terminal, func(fd int) error {
+				group, err := unix.IoctlGetInt(fd, unix.TIOCGPGRP)
+				if err == nil && group > 0 && group != pid {
+					if sid, err := unix.Getsid(group); err == nil && sid == pid {
+						return unix.Kill(-group, unix.SIGKILL)
+					}
+				}
+				return err
+			})
+		}
+		_ = unix.Kill(-pid, unix.SIGKILL)
+		if terminal != nil {
+			terminal.Close()
+		}
+	})
+	// Observe exit without releasing the process-group ID until signaling is done.
+	var info unix.Siginfo
+	err := unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT, nil)
+	for errors.Is(err, unix.EINTR) {
+		err = unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT, nil)
+	}
+	if !stop() {
+		<-stopped
+	}
+	return errors.Join(err, cmd.Wait())
+}
+
+func windowSize(window server.Window) *unix.Winsize {
 	height, width := window.Height, window.Width
 	if height <= 0 || height > 65535 {
 		height = 24
@@ -118,5 +215,5 @@ func windowSize(window server.Window) *pty.Winsize {
 	if width <= 0 || width > 65535 {
 		width = 80
 	}
-	return &pty.Winsize{Rows: uint16(height), Cols: uint16(width)}
+	return &unix.Winsize{Row: uint16(height), Col: uint16(width)}
 }

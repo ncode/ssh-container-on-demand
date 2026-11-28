@@ -1,4 +1,4 @@
-//go:build cgo
+//go:build linux || (darwin && cgo)
 
 /*
 Copyright © 2020 Juliano Martinez <juliano@martinez.io>
@@ -25,6 +25,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"syscall"
 	"time"
@@ -48,6 +49,9 @@ func init() {
 			defer cancel()
 			kernel, err := microvm.KernelPath(viper.GetString("microvm.kernel.path"))
 			if err != nil {
+				return err
+			}
+			if err := microvm.CheckBackend(); err != nil {
 				return err
 			}
 			cpus, err := resourceValue("microvm.cpus", 1)
@@ -81,7 +85,7 @@ func init() {
 			}
 			image := viper.GetString("microvm.image")
 			if image == "" {
-				return errors.New("set microvm.image to a Linux ARM64 OCI image")
+				return fmt.Errorf("set microvm.image to a linux/%s OCI image", runtime.GOARCH)
 			}
 			rootfs, err := microvm.PrepareOCI(ctx, image)
 			if err != nil {
@@ -109,10 +113,10 @@ func init() {
 	serve.Flags().DurationVar(&bootTimeout, "boot-timeout", 30*time.Second, "time to wait for guest SSH")
 	rootCmd.AddCommand(serve)
 	worker := &cobra.Command{
-		Use:              microvm.WorkerCommand + " STATE_DIR KERNEL INITRAMFS ROOTFS CPUS MEMORY_MIB DISK_SIZE_MIB HOSTNAME",
-		Hidden:           true,
-		Args:             cobra.ExactArgs(8),
-		PersistentPreRun: func(_ *cobra.Command, _ []string) {}, // The parent owns configuration.
+		Use:               microvm.WorkerCommand + " STATE_DIR KERNEL INITRAMFS ROOTFS CPUS MEMORY_MIB DISK_SIZE_MIB HOSTNAME DISK_INODES",
+		Hidden:            true,
+		Args:              cobra.ExactArgs(9),
+		PersistentPreRunE: func(_ *cobra.Command, _ []string) error { return nil }, // The parent owns configuration.
 		RunE: func(_ *cobra.Command, args []string) error {
 			cpus, err := strconv.ParseUint(args[4], 10, 64)
 			if err != nil {
@@ -126,7 +130,11 @@ func init() {
 			if err != nil {
 				return fmt.Errorf("worker disk size: %w", err)
 			}
-			return microvm.RunWorker(args[0], args[1], args[2], args[3], microvm.Resources{CPUs: cpus, MemoryMiB: memory, DiskSizeMiB: disk}, args[7])
+			inodes, err := strconv.ParseUint(args[8], 10, 32)
+			if err != nil {
+				return fmt.Errorf("worker disk inodes: %w", err)
+			}
+			return microvm.RunWorker(args[0], args[1], args[2], args[3], microvm.Resources{CPUs: cpus, MemoryMiB: memory, DiskSizeMiB: disk, DiskInodes: uint32(inodes)}, args[7])
 		},
 	}
 	rootCmd.AddCommand(worker)

@@ -1,0 +1,94 @@
+package microvm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+)
+
+// CheckBackend checks that Cloud Hypervisor and KVM are available before image preparation.
+func CheckBackend() error {
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		return fmt.Errorf("serving on Linux requires amd64 or arm64, got %s", runtime.GOARCH)
+	}
+	if _, err := exec.LookPath("cloud-hypervisor"); err != nil {
+		return fmt.Errorf("find cloud-hypervisor on PATH: %w", err)
+	}
+	kvm, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("open KVM device: %w", err)
+	}
+	return kvm.Close()
+}
+
+func hostResourceLimits() (minCPU, maxCPU, minMemory, maxMemory uint64, err error) {
+	var host unix.Sysinfo_t
+	if err := unix.Sysinfo(&host); err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("read host memory capacity: %w", err)
+	}
+	return 1, uint64(min(runtime.NumCPU(), 255)), 512, uint64(host.Totalram) * uint64(host.Unit) / mib, nil
+}
+
+func dialGuestSSH(ctx context.Context, dialer *net.Dialer, socket string) (net.Conn, error) {
+	return dialCloudVSock(ctx, dialer, socket)
+}
+
+func runWorkerVM(ctx context.Context, dir, kernel, initrd, rootfs string, resources Resources, hostname string) error {
+	if !hostnamePattern.MatchString(hostname) {
+		return errors.New("invalid guest hostname")
+	}
+	size, err := rootFSSize(rootfs)
+	if err != nil {
+		return err
+	}
+	resources, err = resources.resolve(size)
+	if err != nil {
+		return err
+	}
+	root, err := os.Open(rootfs)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	disks := []string{"path=/proc/self/fd/3,readonly=on,image_type=raw"}
+	cmdline := "console=hvc0 rdinit=/init panic=1 sshvm.hostname=" + hostname
+	if resources.DiskSizeMiB != 0 {
+		privateDisk := filepath.Join(dir, "rootfs.ext4")
+		if err := createRootDisk(privateDisk, int64(resources.DiskSizeMiB)*mib, resources.DiskInodes); err != nil {
+			return err
+		}
+		disks = append(disks, "path="+privateDisk+",image_type=raw")
+		cmdline += " sshvm.disk=ext4"
+	}
+	args := []string{
+		"--kernel", kernel, "--initramfs", initrd, "--cmdline", cmdline,
+		"--cpus", fmt.Sprintf("boot=%d", resources.CPUs),
+		"--memory", fmt.Sprintf("size=%dM", resources.MemoryMiB),
+		"--console", "file=" + filepath.Join(dir, "serial.log"),
+		"--serial", "off",
+		"--vsock", "cid=3,socket=" + filepath.Join(dir, "ssh.sock"),
+		"--disk",
+	}
+	cmd := exec.CommandContext(ctx, "cloud-hypervisor", append(args, disks...)...)
+	cmd.ExtraFiles = []*os.File{root}
+	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	// Linux ties the parent-death signal to the calling thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("run Cloud Hypervisor: %w", err)
+	}
+	return nil
+}

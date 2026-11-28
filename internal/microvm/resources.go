@@ -1,4 +1,4 @@
-//go:build cgo
+//go:build linux || (darwin && cgo)
 
 package microvm
 
@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-
-	"github.com/Code-Hex/vz/v3"
 )
 
 const mib = 1 << 20
@@ -15,6 +13,7 @@ const maxRootFSBytes = 1 << 30
 
 type Resources struct {
 	CPUs, MemoryMiB, DiskSizeMiB uint64
+	DiskInodes                   uint32
 }
 
 func rootFSSize(path string) (uint64, error) {
@@ -29,12 +28,14 @@ func rootFSSize(path string) (uint64, error) {
 }
 
 func (r Resources) resolve(rootfsBytes uint64) (Resources, error) {
-	minCPU := uint64(vz.VirtualMachineConfigurationMinimumAllowedCPUCount())
-	maxCPU := uint64(vz.VirtualMachineConfigurationMaximumAllowedCPUCount())
-	if r.CPUs < minCPU || r.CPUs > maxCPU {
-		return Resources{}, fmt.Errorf("microvm.cpus must be between %d and %d on this Mac", minCPU, maxCPU)
+	minCPU, maxCPU, platformMinMemory, maxMemory, err := hostResourceLimits()
+	if err != nil {
+		return Resources{}, err
 	}
-	minMemory := max(uint64(512), (vz.VirtualMachineConfigurationMinimumAllowedMemorySize()+mib-1)/mib)
+	if r.CPUs < minCPU || r.CPUs > maxCPU {
+		return Resources{}, fmt.Errorf("microvm.cpus must be between %d and %d on this host", minCPU, maxCPU)
+	}
+	minMemory := max(uint64(512), platformMinMemory)
 	if r.DiskSizeMiB == 0 {
 		minMemory = max(minMemory, (2*rootfsBytes+256*mib+mib-1)/mib)
 	} else {
@@ -46,7 +47,6 @@ func (r Resources) resolve(rootfsBytes uint64) (Resources, error) {
 	if r.MemoryMiB == 0 {
 		r.MemoryMiB = minMemory
 	}
-	maxMemory := vz.VirtualMachineConfigurationMaximumAllowedMemorySize() / mib
 	if r.MemoryMiB < minMemory || r.MemoryMiB > maxMemory {
 		return Resources{}, fmt.Errorf("microvm.memory_mib must be 0 or between %d and %d with this image and disk setting", minMemory, maxMemory)
 	}

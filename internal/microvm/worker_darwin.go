@@ -18,6 +18,7 @@ limitations under the License.
 package microvm
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -28,14 +29,35 @@ import (
 	"github.com/ncode/ssh-container-on-demand/internal/proxy"
 )
 
-// RunWorker owns a single VM until it stops or the parent reaps the worker.
-func RunWorker(dir, kernel, initrd, rootfs string, resources Resources, hostname string) error {
+// CheckBackend checks prerequisites before the server prepares its image.
+func CheckBackend() error {
+	if runtime.GOARCH != "arm64" {
+		return errors.New("serving on macOS requires Apple silicon")
+	}
+	return nil
+}
+
+func hostResourceLimits() (minCPU, maxCPU, minMemory, maxMemory uint64, err error) {
+	return uint64(vz.VirtualMachineConfigurationMinimumAllowedCPUCount()),
+		uint64(vz.VirtualMachineConfigurationMaximumAllowedCPUCount()),
+		(vz.VirtualMachineConfigurationMinimumAllowedMemorySize() + mib - 1) / mib,
+		vz.VirtualMachineConfigurationMaximumAllowedMemorySize() / mib, nil
+}
+
+func dialGuestSSH(ctx context.Context, dialer *net.Dialer, socket string) (net.Conn, error) {
+	return dialer.DialContext(ctx, "unix", socket)
+}
+
+func runWorkerVM(ctx context.Context, dir, kernel, initrd, rootfs string, resources Resources, hostname string) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
 	cfg, err := workerConfiguration(dir, kernel, initrd, rootfs, resources, hostname)
 	if err != nil {
 		return fmt.Errorf("configure Apple Virtualization VM: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	vm, err := vz.NewVirtualMachine(cfg)
 	if err != nil {
@@ -54,15 +76,23 @@ func RunWorker(dir, kernel, initrd, rootfs string, resources Resources, hostname
 		return fmt.Errorf("expose SSH vsock: %w", err)
 	}
 	defer listener.Close()
-	for state := range vm.StateChangedNotify() {
-		switch state {
-		case vz.VirtualMachineStateStopped:
-			return nil
-		case vz.VirtualMachineStateError:
-			return errors.New("Apple Virtualization VM failed")
+	states := vm.StateChangedNotify()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case state, ok := <-states:
+			if !ok {
+				return errors.New("lost Apple Virtualization VM state notifications")
+			}
+			switch state {
+			case vz.VirtualMachineStateStopped:
+				return nil
+			case vz.VirtualMachineStateError:
+				return errors.New("Apple Virtualization VM failed")
+			}
 		}
 	}
-	return errors.New("lost Apple Virtualization VM state notifications")
 }
 
 func workerConfiguration(dir, kernel, initrd, rootfs string, resources Resources, hostname string) (*vz.VirtualMachineConfiguration, error) {
@@ -106,7 +136,7 @@ func workerConfiguration(dir, kernel, initrd, rootfs string, resources Resources
 	disks := []vz.StorageDeviceConfiguration{disk}
 	if resources.DiskSizeMiB != 0 {
 		scratch := filepath.Join(dir, "rootfs.ext4")
-		if err := createRootDisk(scratch, int64(resources.DiskSizeMiB)*mib); err != nil {
+		if err := createRootDisk(scratch, int64(resources.DiskSizeMiB)*mib, resources.DiskInodes); err != nil {
 			return nil, err
 		}
 		writable, err := diskDevice(scratch, false)
@@ -126,7 +156,7 @@ func workerConfiguration(dir, kernel, initrd, rootfs string, resources Resources
 		return nil, err
 	}
 	cfg.SetSocketDevicesVirtualMachineConfiguration([]vz.SocketDeviceConfiguration{sock})
-	attachment, err := vz.NewFileSerialPortAttachment(filepath.Join(dir, "serial.log"), false)
+	attachment, err := vz.NewFileSerialPortAttachment(filepath.Join(dir, "serial.log"), true)
 	if err != nil {
 		return nil, err
 	}

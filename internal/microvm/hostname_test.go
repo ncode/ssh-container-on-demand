@@ -1,4 +1,4 @@
-//go:build cgo
+//go:build linux || (darwin && cgo)
 
 package microvm
 

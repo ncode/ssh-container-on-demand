@@ -1,0 +1,6 @@
+schema: spec-driven
+context: |
+  A Go service boots one disposable Linux VM for each admitted TCP connection.
+  Apple silicon uses Virtualization.framework, and Linux hosts use Cloud Hypervisor with KVM.
+  The host prepares the OCI archive and starts a worker. The guest provisions the root filesystem and serves SSH over vsock.
+  The Makefile builds the guest bootstrap before building the host executable. The macOS build signs the executable.

@@ -4,7 +4,7 @@ microvm:
   username: shell
   uid: 1000
   kernel:
-    path: /absolute/path/to/arm64/Image
+    path: /absolute/path/to/kernel # ARM64 Image or x86-64 ELF with PVH
   cpus: 1
   memory_mib: 512     # 0 chooses memory based on the image and disk mode.
   disk_size_mib: 1024 # 0 keeps the writable root in RAM.

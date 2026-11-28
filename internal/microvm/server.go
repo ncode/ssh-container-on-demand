@@ -1,3 +1,5 @@
+//go:build linux || (darwin && cgo)
+
 /*
 Copyright © 2020 Juliano Martinez <juliano@martinez.io>
 
@@ -69,6 +71,16 @@ func NewServer(image, kernel, initrd string, resources Resources, maxConnections
 	if err != nil {
 		return nil, err
 	}
+	if resources.DiskSizeMiB != 0 {
+		plan, err := planRootDisk(image, resources.DiskSizeMiB)
+		if err != nil {
+			return nil, fmt.Errorf("plan writable root disk: %w", err)
+		}
+		if err := plan.validate(resources.DiskSizeMiB); err != nil {
+			return nil, err
+		}
+		resources.DiskInodes = plan.inodes
+	}
 	executable, err := os.Executable()
 	if err != nil {
 		return nil, fmt.Errorf("find worker executable: %w", err)
@@ -137,14 +149,36 @@ func (s *Server) handle(parent context.Context, client net.Conn) error {
 		}
 	}()
 	socket := filepath.Join(dir, "ssh.sock")
+	serial, err := os.OpenFile(filepath.Join(dir, "serial.log"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer serial.Close()
+	state, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer state.Close()
+	parentReader, parentWriter, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer parentReader.Close()
+	defer parentWriter.Close()
 	// Isolate native VM resources and allow cancellation even during native startup.
 	hostname := vmHostname(strings.TrimPrefix(filepath.Base(dir), stateDirPrefix))
 	vm := exec.CommandContext(ctx, s.executable, WorkerCommand, dir, s.kernel, s.initrd, s.image,
-		strconv.FormatUint(s.resources.CPUs, 10), strconv.FormatUint(s.resources.MemoryMiB, 10), strconv.FormatUint(s.resources.DiskSizeMiB, 10), hostname)
+		strconv.FormatUint(s.resources.CPUs, 10), strconv.FormatUint(s.resources.MemoryMiB, 10), strconv.FormatUint(s.resources.DiskSizeMiB, 10), hostname,
+		strconv.FormatUint(uint64(s.resources.DiskInodes), 10))
 	vm.Stdout, vm.Stderr = os.Stderr, os.Stderr
+	vm.ExtraFiles = []*os.File{parentReader, state}
+	vm.Cancel = parentWriter.Close
+	vm.WaitDelay = 4 * time.Second
 	if err := vm.Start(); err != nil {
 		return fmt.Errorf("start microVM worker: %w", err)
 	}
+	parentReader.Close()
+	state.Close()
 	exited := make(chan struct{})
 	var exitErr error
 	go func() {
@@ -160,15 +194,10 @@ func (s *Server) handle(parent context.Context, client net.Conn) error {
 		} else {
 			err = fmt.Errorf("waiting for guest SSH on vsock port 22: %w", err)
 		}
-		if file, openErr := os.Open(filepath.Join(dir, "serial.log")); openErr == nil {
-			defer file.Close()
-			if info, statErr := file.Stat(); statErr == nil {
-				offset := max(info.Size()-4096, 0)
-				if _, seekErr := file.Seek(offset, io.SeekStart); seekErr == nil {
-					if tail, readErr := io.ReadAll(io.LimitReader(file, 4096)); readErr == nil && len(tail) > 0 {
-						return fmt.Errorf("%w; guest serial: %s", err, tail)
-					}
-				}
+		if info, statErr := serial.Stat(); statErr == nil {
+			tail := make([]byte, min(info.Size(), 4096))
+			if n, _ := serial.ReadAt(tail, info.Size()-int64(len(tail))); n > 0 {
+				return fmt.Errorf("%w; guest serial: %s", err, tail[:n])
 			}
 		}
 		return err
@@ -220,7 +249,7 @@ func waitForSSH(ctx context.Context, socket string, exited <-chan struct{}) (net
 			return nil, errVMExited
 		default:
 		}
-		conn, err := d.DialContext(ctx, "unix", socket)
+		conn, err := dialGuestSSH(ctx, &d, socket)
 		if err == nil {
 			deadline := time.Now().Add(probeTimeout)
 			if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {

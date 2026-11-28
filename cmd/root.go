@@ -16,9 +16,10 @@ limitations under the License.
 package cmd
 
 import (
+	"errors"
 	"fmt"
-	"log"
 	"os"
+	"path/filepath"
 
 	"github.com/spf13/cobra"
 
@@ -30,16 +31,17 @@ var cfgFile string
 
 // rootCmd represents the base command when called without any subcommands
 var rootCmd = &cobra.Command{
-	Use:              "ssh-container-on-demand",
-	Short:            "Start an isolated SSH environment on demand",
-	PersistentPreRun: func(_ *cobra.Command, _ []string) { initConfig() },
+	Use:               "ssh-container-on-demand",
+	Short:             "Start an isolated SSH environment on demand",
+	SilenceErrors:     true,
+	PersistentPreRunE: func(_ *cobra.Command, _ []string) error { return initConfig() },
 }
 
 // Execute adds all child commands to the root command and sets flags appropriately.
 // This is called by main.main(). It only needs to happen once to the rootCmd.
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
-		fmt.Println(err)
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
@@ -49,27 +51,32 @@ func init() {
 }
 
 // initConfig reads in config file and ENV variables if set.
-func initConfig() {
+func initConfig() error {
+	selection := cfgFile
 	if cfgFile != "" {
-		// Use config file from the flag.
 		viper.SetConfigFile(cfgFile)
 	} else {
-		// Find home directory.
 		home, err := homedir.Dir()
 		if err != nil {
-			fmt.Println(err)
-			os.Exit(1)
+			return fmt.Errorf("locate home configuration: %w", err)
 		}
 
-		// Search config in home directory with name ".ssh-container-on-demand" (without extension).
 		viper.AddConfigPath(home)
 		viper.SetConfigName(".ssh-container-on-demand")
+		selection = filepath.Join(home, ".ssh-container-on-demand")
 	}
 
 	viper.AutomaticEnv() // read in environment variables that match
 
-	// If a config file is found, read it in.
 	if err := viper.ReadInConfig(); err != nil {
-		log.Fatalln("unable to find config file")
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			return fmt.Errorf("configuration: %w", err)
+		}
+		if used := viper.ConfigFileUsed(); used != "" {
+			selection = used
+		}
+		return fmt.Errorf("configuration %q: %w", selection, err)
 	}
+	return nil
 }
