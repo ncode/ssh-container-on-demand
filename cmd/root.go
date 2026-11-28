@@ -53,19 +53,19 @@ func init() {
 // initConfig reads in config file and ENV variables if set.
 func initConfig() error {
 	selection := cfgFile
-	if cfgFile != "" {
-		viper.SetConfigFile(cfgFile)
-	} else {
+	if selection == "" {
 		home, err := homedir.Dir()
 		if err != nil {
 			return fmt.Errorf("locate home configuration: %w", err)
 		}
 
-		viper.AddConfigPath(home)
-		viper.SetConfigName(".ssh-container-on-demand")
-		selection = filepath.Join(home, ".ssh-container-on-demand")
+		selection, err = defaultConfigPath(home)
+		if err != nil {
+			return err
+		}
 	}
 
+	viper.SetConfigFile(selection)
 	viper.AutomaticEnv() // read in environment variables that match
 
 	if err := viper.ReadInConfig(); err != nil {
@@ -73,10 +73,26 @@ func initConfig() error {
 		if errors.As(err, &pathErr) {
 			return fmt.Errorf("configuration: %w", err)
 		}
-		if used := viper.ConfigFileUsed(); used != "" {
-			selection = used
-		}
 		return fmt.Errorf("configuration %q: %w", selection, err)
 	}
 	return nil
+}
+
+// defaultConfigPath preserves Viper's format order and returns the first discovery error.
+func defaultConfigPath(home string) (string, error) {
+	base := filepath.Join(home, ".ssh-container-on-demand")
+	for _, ext := range viper.SupportedExts {
+		path := base + "." + ext
+		info, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("discover configuration: %w", err)
+		}
+		if !info.IsDir() {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("default configuration %q not found", base)
 }

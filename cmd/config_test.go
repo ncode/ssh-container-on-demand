@@ -65,3 +65,95 @@ func TestServeCLIHelper(t *testing.T) {
 	}
 	t.Fatal("missing CLI arguments")
 }
+
+func TestDefaultConfigDiagnostics(t *testing.T) {
+	for _, scenario := range []string{"absent", "priority", "malformed", "unreadable first", "unsearchable home", "inaccessible symlink target", "symlink loop", "supported symlink", "directory candidate", "explicit bypass"} {
+		t.Run(scenario, func(t *testing.T) {
+			home := t.TempDir()
+			base := filepath.Join(home, ".ssh-container-on-demand")
+			first, second := base+".json", base+".yaml"
+			write := func(path, content string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			link := func(target, name string) {
+				t.Helper()
+				if err := os.Symlink(target, name); err != nil {
+					t.Fatal(err)
+				}
+			}
+			deny := func(dir string) {
+				t.Helper()
+				if os.Geteuid() == 0 {
+					t.Skip("mode-bit denial needs an unprivileged subprocess")
+				}
+				if err := os.Chmod(dir, 0); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.Chmod(dir, 0700) })
+			}
+			const jsonConfig = `{"microvm":{"kernel":{"path":"selected-json-kernel"}}}`
+			const yamlConfig = "microvm:\n  kernel:\n    path: selected-yaml-kernel\n"
+			args := []string{"serve"}
+			var want, cause string
+			if scenario != "absent" {
+				write(second, yamlConfig)
+			}
+			switch scenario {
+			case "absent":
+				want, cause = base, "not found"
+			case "priority":
+				write(first, jsonConfig)
+				want, cause = "selected-json-kernel", "microvm.kernel.path"
+			case "malformed":
+				write(first, "{")
+				want, cause = first, "unexpected end"
+			case "unreadable first":
+				write(first, jsonConfig)
+				deny(first)
+				want, cause = first, "permission denied"
+			case "unsearchable home":
+				deny(home)
+				want, cause = first, "permission denied"
+			case "inaccessible symlink target":
+				dir := filepath.Join(home, "hidden")
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				file := filepath.Join(dir, "config")
+				write(file, jsonConfig)
+				link(file, first)
+				deny(dir)
+				want, cause = first, "permission denied"
+			case "symlink loop":
+				link(first, first)
+				want, cause = first, "too many levels"
+			case "supported symlink":
+				file := filepath.Join(home, "config")
+				write(file, jsonConfig)
+				link(file, first)
+				want, cause = "selected-json-kernel", "microvm.kernel.path"
+			case "directory candidate":
+				if err := os.Mkdir(first, 0700); err != nil {
+					t.Fatal(err)
+				}
+				want, cause = "selected-yaml-kernel", "microvm.kernel.path"
+			case "explicit bypass":
+				link(first, first)
+				args = []string{"--config", second, "serve"}
+				want, cause = "selected-yaml-kernel", "microvm.kernel.path"
+			}
+			command := exec.Command(os.Args[0], append([]string{"-test.run=^TestServeCLIHelper$", "--"}, args...)...)
+			command.Dir = t.TempDir()
+			command.Env = append(os.Environ(), "SSHVM_TEST_CLI=1", "HOME="+home)
+			output, err := command.CombinedOutput()
+			exit, ok := err.(*exec.ExitError)
+			msg := string(output)
+			if !ok || exit.ExitCode() != 1 || strings.Count(msg, want) != 1 || !strings.Contains(strings.ToLower(msg), cause) || strings.Contains(msg, "listening for SSH connections") {
+				t.Fatalf("command output %q, exit %v", output, err)
+			}
+		})
+	}
+}
