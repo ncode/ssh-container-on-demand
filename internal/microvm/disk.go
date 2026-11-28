@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
 
@@ -24,16 +23,14 @@ type rootDiskPlan struct {
 }
 
 func planRootDisk(filename string, sizeMiB uint64) (rootDiskPlan, error) {
-	image, err := os.Open(filename)
+	files, err := readFinalArchive(filename)
 	if err != nil {
 		return rootDiskPlan{}, err
 	}
-	defer image.Close()
 	blockSize := uint64(4096)
 	if sizeMiB < 512 {
 		blockSize = 1024
 	}
-	reader := tar.NewReader(image)
 	directories := map[string]uint64{".": 24}
 	aliases := make(map[string]uint32)
 	plan := rootDiskPlan{inodes: reservedDiskInodes + 8, blocks: 16}
@@ -42,39 +39,23 @@ func planRootDisk(filename string, sizeMiB uint64) (rootDiskPlan, error) {
 		alignedNameBytes := (len(path.Base(name)) + 3) &^ 3
 		directories[path.Dir(name)] += uint64(8 + alignedNameBytes)
 	}
-	for {
-		header, err := reader.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return rootDiskPlan{}, err
-		}
-		name := path.Clean(header.Name)
+	for name, entry := range files {
 		if name == "." {
 			continue
 		}
-		for parent := path.Dir(name); directories[parent] == 0; parent = path.Dir(parent) {
-			directories[parent] = 24
-			addName(parent)
+		addName(name)
+		header := &entry.header
+		if name != header.Name {
+			aliases[header.Name]++
+			if names := aliases[header.Name] + 1; names > maxExt4Links {
+				return rootDiskPlan{}, fmt.Errorf("microvm.disk_size_mib %d: ext4 inode %q requires %d names (limit %d)", sizeMiB, header.Name, names, maxExt4Links)
+			}
+			continue
 		}
 		switch header.Typeflag {
 		case tar.TypeDir:
-			if directories[name] == 0 {
-				directories[name] = 24
-				addName(name)
-			}
-		case tar.TypeReg, tar.TypeRegA, tar.TypeSymlink, tar.TypeLink:
-			addName(name)
-			if header.Typeflag == tar.TypeLink {
-				// Flattened aliases name the data-bearing entry, which can appear later.
-				target := path.Clean(header.Linkname)
-				aliases[target]++
-				if names := aliases[target] + 1; names > maxExt4Links {
-					return rootDiskPlan{}, fmt.Errorf("microvm.disk_size_mib %d: ext4 inode %q requires %d names (limit %d)", sizeMiB, target, names, maxExt4Links)
-				}
-				continue
-			}
+			directories[name] += 24
+		case tar.TypeReg, tar.TypeRegA, tar.TypeSymlink:
 			plan.inodes++
 			if header.Typeflag == tar.TypeSymlink && len(header.Linkname) >= 60 {
 				bytes := uint64(len(header.Linkname)) + 1

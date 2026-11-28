@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"os"
 	"path"
 	"slices"
 	"strings"
@@ -34,6 +35,9 @@ func exportRootFS(img v1.Image, out io.Writer) error {
 		if err := mergeImageLayer(layer, i, files, indexBudget{maxIndexEntries, maxIndexBytes}); err != nil {
 			return fmt.Errorf("apply OCI layer %d (metadata limits %d entries, %d MiB): %w", i+1, maxIndexEntries, maxIndexBytes>>20, err)
 		}
+	}
+	if err := validateFinalNames(files); err != nil {
+		return err
 	}
 	return writeImageTar(out, files, layers)
 }
@@ -115,9 +119,8 @@ func mergeImageLayer(layer v1.Layer, index int, files map[string]*imageEntry, bu
 			deleted[path.Join(dir, target)] = true
 			continue
 		}
-		if header.Typeflag == tar.TypeSymlink && !path.IsAbs(header.Linkname) &&
-			!fs.ValidPath(path.Join(dir, header.Linkname)) {
-			return fmt.Errorf("unsupported relative symlink target for %q", name)
+		if err := validateSymlink(name, header); err != nil {
+			return err
 		}
 		if _, exists := additions[name]; exists {
 			return fmt.Errorf("duplicate OCI path %q", name)
@@ -134,29 +137,14 @@ func mergeImageLayer(layer v1.Layer, index int, files map[string]*imageEntry, bu
 		}
 	}
 	maps.Copy(files, additions)
-	ensureDirs := func(dir string) error {
-		for dir != "." {
-			if entry := files[dir]; entry != nil {
-				if entry.header.Typeflag != tar.TypeDir {
-					return fmt.Errorf("OCI parent %q is not a directory", dir)
-				}
-				break
-			}
-			if err := budget.take(dir, nil); err != nil {
-				return err
-			}
-			files[dir] = &imageEntry{header: tar.Header{Name: dir, Typeflag: tar.TypeDir, Mode: 0755}, layer: index}
-			dir = path.Dir(dir)
-		}
-		return nil
-	}
+
 	for dir := range opaque {
-		if err := ensureDirs(dir); err != nil {
+		if err := ensureImageDirs(files, dir, index, &budget); err != nil {
 			return err
 		}
 	}
 	for name := range additions {
-		if err := ensureDirs(path.Dir(name)); err != nil {
+		if err := ensureImageDirs(files, path.Dir(name), index, &budget); err != nil {
 			return err
 		}
 	}
@@ -168,6 +156,87 @@ func mergeImageLayer(layer v1.Layer, index int, files map[string]*imageEntry, bu
 		}
 	}
 	return nil
+}
+
+func ensureImageDirs(files map[string]*imageEntry, dir string, layer int, budget *indexBudget) error {
+	for dir != "." {
+		if entry := files[dir]; entry != nil {
+			if entry.header.Typeflag != tar.TypeDir {
+				return fmt.Errorf("OCI parent %q is not a directory", dir)
+			}
+			break
+		}
+		if err := budget.take(dir, nil); err != nil {
+			return err
+		}
+		files[dir] = &imageEntry{header: tar.Header{Name: dir, Typeflag: tar.TypeDir, Mode: 0755}, layer: layer}
+		dir = path.Dir(dir)
+	}
+	return nil
+}
+
+func validateFinalNames(files map[string]*imageEntry) error {
+	for name, entry := range files {
+		// The index includes every implicit directory as a separate entry.
+		if n := len(path.Base(name)); n > 255 {
+			return fmt.Errorf("OCI path %q has a %d-byte component (limit 255)", name, n)
+		}
+		if err := validateSymlink(name, &entry.header); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateSymlink(name string, h *tar.Header) error {
+	if h.Typeflag == tar.TypeSymlink && !path.IsAbs(h.Linkname) && !fs.ValidPath(path.Join(path.Dir(name), h.Linkname)) {
+		return fmt.Errorf("unsupported relative symlink target %q for %q", h.Linkname, name)
+	}
+	return nil
+}
+
+// Flattened archives can contain forward hard links, including in older caches.
+func readFinalArchive(filename string) (map[string]*imageEntry, error) {
+	f, err := os.Open(filename)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	files := make(map[string]*imageEntry)
+	budget := indexBudget{maxIndexEntries, maxIndexBytes}
+	reader := tar.NewReader(f)
+	for {
+		h, err := reader.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		name := path.Clean(h.Name)
+		if !fs.ValidPath(name) || name == "." && h.Typeflag != tar.TypeDir {
+			return nil, fmt.Errorf("invalid OCI path %q", h.Name)
+		}
+		if err := budget.take(name, h); err != nil {
+			return nil, err
+		}
+		if files[name] != nil {
+			return nil, fmt.Errorf("duplicate OCI path %q", name)
+		}
+		h.Name = name
+		files[name] = &imageEntry{header: *h}
+	}
+	for name, entry := range files {
+		if err := ensureImageDirs(files, path.Dir(name), 0, &budget); err != nil {
+			return nil, err
+		}
+		if entry.header.Typeflag == tar.TypeLink {
+			if _, err := resolveImageLink(files, name); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return files, validateFinalNames(files)
 }
 
 func hiddenByLayer(name string, additions map[string]*imageEntry, deleted, opaque map[string]bool) bool {

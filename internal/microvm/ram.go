@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path"
@@ -38,48 +37,32 @@ func planRAMRoot(filename string, page uint64) (ramRootPlan, error) {
 	if page != 4096 && page != 16384 && page != 65536 {
 		return plan, errors.New("unsupported guest page size")
 	}
-	f, err := os.Open(filename)
+	files, err := readFinalArchive(filename)
 	if err != nil {
 		return plan, err
 	}
-	defer f.Close()
-	r := tar.NewReader(f)
-	dirs := map[string]bool{".": true}
 	// Include the mount root. tmpfs also charges hard-link directory entries.
 	plan.names = 1
-	for {
-		h, err := r.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return plan, err
-		}
-		name := path.Clean(h.Name)
+	for name, entry := range files {
 		if name == "." {
 			continue
 		}
-		for dir := path.Dir(name); !dirs[dir]; dir = path.Dir(dir) {
-			dirs[dir] = true
-			plan.names++
-			plan.metadata += uint64(len(path.Base(dir)))
-		}
-		if h.Typeflag == tar.TypeDir {
-			if dirs[name] {
-				continue
-			}
-			dirs[name] = true
-		}
 		plan.names++
 		plan.metadata += uint64(len(path.Base(name)))
+		h := &entry.header
+		if name != h.Name {
+			plan.aliases++
+			continue
+		}
 		var bytes uint64
 		switch h.Typeflag {
 		case tar.TypeReg, tar.TypeRegA:
 			bytes = uint64(h.Size)
 		case tar.TypeSymlink:
+			if n := len(h.Linkname); n > 4095 {
+				return plan, fmt.Errorf("RAM symlink %q target requires %d bytes (limit 4095)", name, n)
+			}
 			bytes = uint64(len(h.Linkname)) + 1
-		case tar.TypeLink:
-			plan.aliases++
 		case tar.TypeDir:
 		default:
 			return plan, fmt.Errorf("unsupported OCI tar entry type %d", h.Typeflag)
