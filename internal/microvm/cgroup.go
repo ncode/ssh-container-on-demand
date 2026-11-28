@@ -24,9 +24,9 @@ type cgroupFS interface {
 var errMountChanged = errors.New("mount table changed during memory discovery")
 
 // cgroupMemory considers hard limits visible in the process's mount namespace.
-func cgroupMemory(root cgroupFS, physical uint64) (uint64, string, error) {
+func cgroupMemory(root cgroupFS, physical uint64, tid int) (uint64, string, error) {
 	for range 2 {
-		groups, err := fs.ReadFile(root, "proc/self/cgroup")
+		groups, err := fs.ReadFile(root, "proc/thread-self/cgroup")
 		if errors.Is(err, fs.ErrNotExist) {
 			// Kernels built without cgroups omit both the membership file and the filesystem types.
 			formats, readErr := fs.ReadFile(root, "proc/filesystems")
@@ -41,8 +41,8 @@ func cgroupMemory(root cgroupFS, physical uint64) (uint64, string, error) {
 		if err != nil {
 			return 0, "", err
 		}
-		capacity, source, limitErr := memoryFromGroups(root, physical, groups)
-		current, err := fs.ReadFile(root, "proc/self/cgroup")
+		capacity, source, limitErr := memoryFromGroups(root, physical, groups, tid)
+		current, err := fs.ReadFile(root, "proc/thread-self/cgroup")
 		if err != nil {
 			return 0, "", err
 		}
@@ -53,7 +53,7 @@ func cgroupMemory(root cgroupFS, physical uint64) (uint64, string, error) {
 	return 0, "", errors.New("process membership or mounts changed during memory discovery")
 }
 
-func memoryFromGroups(root cgroupFS, physical uint64, groups []byte) (amount uint64, label string, resultErr error) {
+func memoryFromGroups(root cgroupFS, physical uint64, groups []byte, tid int) (amount uint64, label string, resultErr error) {
 	member, kind := "", ""
 	for line := range strings.SplitSeq(string(groups), "\n") {
 		if line == "" {
@@ -75,19 +75,19 @@ func memoryFromGroups(root cgroupFS, physical uint64, groups []byte) (amount uin
 	if kind == "" {
 		return cap, source, nil
 	}
-	mounts, err := fs.ReadFile(root, "proc/self/mountinfo")
+	mounts, err := fs.ReadFile(root, "proc/thread-self/mountinfo")
 	if err != nil {
 		return 0, "", err
 	}
 	defer func() {
-		current, err := fs.ReadFile(root, "proc/self/mountinfo")
+		current, err := fs.ReadFile(root, "proc/thread-self/mountinfo")
 		if err != nil {
 			amount, label, resultErr = 0, "", err
 		} else if !bytes.Equal(mounts, current) {
 			amount, label, resultErr = 0, "", errMountChanged
 		}
 	}()
-	views, err := governingCgroups(root, string(mounts), kind, member)
+	views, err := governingCgroups(root, string(mounts), kind, member, tid)
 	if err != nil {
 		return 0, "", err
 	}
@@ -221,7 +221,7 @@ func memoryFromGroups(root cgroupFS, physical uint64, groups []byte) (amount uin
 
 type cgroupView struct{ dir, root, mount, id string }
 
-func governingCgroups(root cgroupFS, mounts, kind, member string) ([]cgroupView, error) {
+func governingCgroups(root cgroupFS, mounts, kind, member string, tid int) ([]cgroupView, error) {
 	if path.Clean(member) != member {
 		return nil, errors.New("process cgroup outside visible namespace")
 	}
@@ -270,7 +270,7 @@ func governingCgroups(root cgroupFS, mounts, kind, member string) ([]cgroupView,
 	}
 	var evidenceErr error
 	for _, v := range relative {
-		ok, err := containsCaller(root, v, kind)
+		ok, err := containsCaller(root, v, kind, tid)
 		if err != nil {
 			evidenceErr = errors.Join(evidenceErr, err)
 		}
@@ -284,15 +284,19 @@ func governingCgroups(root cgroupFS, mounts, kind, member string) ([]cgroupView,
 	return nil, errors.Join(fmt.Errorf("no verified %s mount for process membership", kind), evidenceErr)
 }
 
-func containsCaller(root cgroupFS, v cgroupView, kind string) (bool, error) {
-	// /proc/self/cgroup describes the thread-group leader, whose TID equals the PID.
-	list := "cgroup.threads"
-	if kind == "cgroup" {
-		list = "tasks"
+func containsCaller(root cgroupFS, v cgroupView, kind string, tid int) (bool, error) {
+	// On v1, another thread can put the same process ID in a different leaf.
+	lists := []string{"tasks"}
+	if kind == "cgroup2" {
+		lists = []string{"cgroup.procs", "cgroup.threads"}
 	}
-	pid := strconv.Itoa(os.Getpid())
 	var cause error
-	for _, name := range []string{"cgroup.procs", list} {
+	for _, name := range lists {
+		id := tid
+		if name == "cgroup.procs" {
+			id = os.Getpid()
+		}
+		want := strconv.Itoa(id)
 		f, err := root.openGroup(v.id, v.dir, name)
 		if err != nil {
 			cause = errors.Join(cause, err)
@@ -300,7 +304,7 @@ func containsCaller(root cgroupFS, v cgroupView, kind string) (bool, error) {
 		}
 		scan := bufio.NewScanner(f)
 		for scan.Scan() {
-			if scan.Text() == pid {
+			if scan.Text() == want {
 				f.Close()
 				return true, nil
 			}

@@ -36,7 +36,7 @@ func TestCgroupMemory(t *testing.T) {
 		{"overflow", "0::/", v2, map[string]string{"mount path/memory.max": "18446744073709551616"}, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := fstest.MapFS{"proc/self/cgroup": {Data: []byte(tc.membership)}, "proc/self/mountinfo": {Data: []byte(tc.mounts)}}
+			f := fstest.MapFS{"proc/thread-self/cgroup": {Data: []byte(tc.membership)}, "proc/thread-self/mountinfo": {Data: []byte(tc.mounts)}}
 			for k, v := range tc.files {
 				f[k] = &fstest.MapFile{Data: []byte(v)}
 			}
@@ -44,14 +44,14 @@ func TestCgroupMemory(t *testing.T) {
 				prefix := strings.TrimPrefix(tc.membership, "0::")
 				f[path.Join("mount path", prefix, "cgroup.procs")] = &fstest.MapFile{Data: []byte(strconv.Itoa(os.Getpid()))}
 			}
-			got, _, err := cgroupMemory(mountedFixture{FS: f}, 8<<20)
+			got, _, err := cgroupMemory(mountedFixture{FS: f}, 8<<20, os.Getpid())
 			if (err != nil) != tc.bad || err == nil && got != tc.want {
 				t.Fatalf("capacity %d, error %v", got, err)
 			}
 		})
 	}
-	f := fstest.MapFS{"proc/self/cgroup": {Data: []byte("0::/")}, "proc/self/mountinfo": {Data: []byte(v2)}, "mount path/memory.max": {}, "mount path/cgroup.procs": {Data: []byte(strconv.Itoa(os.Getpid()))}}
-	if _, _, err := cgroupMemory(mountedFixture{FS: denyLimit{f}}, 8<<20); !errors.Is(err, fs.ErrPermission) {
+	f := fstest.MapFS{"proc/thread-self/cgroup": {Data: []byte("0::/")}, "proc/thread-self/mountinfo": {Data: []byte(v2)}, "mount path/memory.max": {}, "mount path/cgroup.procs": {Data: []byte(strconv.Itoa(os.Getpid()))}}
+	if _, _, err := cgroupMemory(mountedFixture{FS: denyLimit{f}}, 8<<20, os.Getpid()); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("active limit: %v", err)
 	}
 }
@@ -67,12 +67,12 @@ func (f denyLimit) Open(name string) (fs.File, error) {
 
 func TestKernelWithoutCgroupSupport(t *testing.T) {
 	f := fstest.MapFS{"proc/filesystems": {Data: []byte("nodev\tproc\n\text4\n")}}
-	got, source, err := cgroupMemory(mountedFixture{FS: f}, 8<<20)
+	got, source, err := cgroupMemory(mountedFixture{FS: f}, 8<<20, os.Getpid())
 	if err != nil || got != 8<<20 || source != "physical RAM" {
 		t.Fatalf("kernel without cgroups: %d %s %v", got, source, err)
 	}
 	f["proc/filesystems"] = &fstest.MapFile{Data: []byte("nodev\tproc\nnodev\tcgroup2\n")}
-	if _, _, err := cgroupMemory(mountedFixture{FS: f}, 8<<20); !errors.Is(err, fs.ErrNotExist) {
+	if _, _, err := cgroupMemory(mountedFixture{FS: f}, 8<<20, os.Getpid()); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("missing membership on cgroup kernel: %v", err)
 	}
 }
@@ -96,11 +96,11 @@ func TestExactCgroupMembership(t *testing.T) {
 		{"aliases", "0::/team/app", full + alias, map[string]string{"full/team/app/memory.max": "max", "full/team/memory.max": "4294967296", "alias/app/memory.max": "max", "alias/memory.max": "4294967296"}, 4 << 30},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := fstest.MapFS{"proc/self/cgroup": {Data: []byte(tc.member)}, "proc/self/mountinfo": {Data: []byte(tc.mounts)}}
+			f := fstest.MapFS{"proc/thread-self/cgroup": {Data: []byte(tc.member)}, "proc/thread-self/mountinfo": {Data: []byte(tc.mounts)}}
 			for k, v := range tc.files {
 				f[k] = &fstest.MapFile{Data: []byte(v)}
 			}
-			got, _, err := cgroupMemory(mountedFixture{FS: f}, 8<<30)
+			got, _, err := cgroupMemory(mountedFixture{FS: f}, 8<<30, os.Getpid())
 			if tc.want == 0 {
 				if err == nil {
 					t.Fatal("accepted ambiguous view")
@@ -115,8 +115,38 @@ func TestExactCgroupMembership(t *testing.T) {
 }
 
 func TestDeniedMembershipEvidence(t *testing.T) {
-	f := fstest.MapFS{"proc/self/cgroup": {Data: []byte("0::/member")}, "proc/self/mountinfo": {Data: []byte("4 2 0:4 /partial /denied rw - cgroup2 cgroup rw")}, "denied/member/memory.max": {Data: []byte("1")}}
-	if _, _, err := cgroupMemory(mountedFixture{FS: denyLimit{f}}, 8<<20); !errors.Is(err, fs.ErrPermission) {
+	f := fstest.MapFS{"proc/thread-self/cgroup": {Data: []byte("0::/member")}, "proc/thread-self/mountinfo": {Data: []byte("4 2 0:4 /partial /denied rw - cgroup2 cgroup rw")}, "denied/member/memory.max": {Data: []byte("1")}}
+	if _, _, err := cgroupMemory(mountedFixture{FS: denyLimit{f}}, 8<<20, os.Getpid()); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("expected membership permission cause, got %v", err)
+	}
+}
+
+func TestMemoryOfLaunchingThread(t *testing.T) {
+	const launcher = 726
+	f := fstest.MapFS{
+		"proc/self/cgroup":        {Data: []byte("3:memory:/leader")},
+		"proc/thread-self/cgroup": {Data: []byte("3:memory:/launch")},
+	}
+	for _, view := range []string{"proc/self/mountinfo", "proc/thread-self/mountinfo"} {
+		f[view] = &fstest.MapFile{Data: []byte("4 2 0:3 /delegated /alias rw - cgroup memory rw,memory")}
+	}
+	for _, leaf := range []string{"leader", "launch"} {
+		base := "alias/" + leaf + "/"
+		f[base+"cgroup.procs"] = &fstest.MapFile{Data: []byte(strconv.Itoa(os.Getpid()))}
+		limit, task := "4096", os.Getpid()
+		if leaf == "launch" {
+			limit, task = "1024", launcher
+		}
+		f[base+"tasks"] = &fstest.MapFile{Data: []byte(strconv.Itoa(task))}
+		f[base+"memory.limit_in_bytes"] = &fstest.MapFile{Data: []byte(limit)}
+		f[base+"memory.stat"] = &fstest.MapFile{Data: []byte("hierarchical_memory_limit " + limit)}
+	}
+	got, _, err := cgroupMemory(mountedFixture{FS: f}, 8192, launcher)
+	if err != nil || got != 1024 {
+		t.Fatalf("launch ceiling %d, %v", got, err)
+	}
+	f["alias/launch/tasks"] = &fstest.MapFile{Data: []byte(strconv.Itoa(os.Getpid()))}
+	if _, _, err := cgroupMemory(mountedFixture{FS: f}, 8192, launcher); err == nil {
+		t.Fatal("leader alone authenticated a v1 task alias")
 	}
 }

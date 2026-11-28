@@ -34,7 +34,9 @@ func hostResourceLimits() (minCPU, maxCPU, minMemory, maxMemory uint64, source s
 	if err := unix.Sysinfo(&host); err != nil {
 		return 0, 0, 0, 0, "", fmt.Errorf("read host memory capacity: %w", err)
 	}
-	capacity, source, err := cgroupMemory(linuxCgroupFS{os.DirFS("/")}, uint64(host.Totalram)*uint64(host.Unit))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	capacity, source, err := cgroupMemory(linuxCgroupFS{os.DirFS("/")}, uint64(host.Totalram)*uint64(host.Unit), unix.Gettid())
 	if err != nil {
 		return 0, 0, 0, 0, "", fmt.Errorf("discover Linux memory capacity: %w", err)
 	}

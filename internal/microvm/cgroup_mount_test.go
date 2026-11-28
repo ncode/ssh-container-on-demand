@@ -67,8 +67,8 @@ func TestGoverningMountIdentity(t *testing.T) {
 					}
 					files := fstest.MapFS{}
 					put := func(file, value string) { files[strings.TrimPrefix(file, "/")] = &fstest.MapFile{Data: []byte(value)} }
-					put("proc/self/cgroup", member)
-					put("proc/self/mountinfo", mounts)
+					put("proc/thread-self/cgroup", member)
+					put("proc/thread-self/mountinfo", mounts)
 					for _, base := range []string{"/main", "/alias"} {
 						for _, sub := range []string{"", "team", "team/app"} {
 							dir := path.Join(base, sub)
@@ -85,7 +85,7 @@ func TestGoverningMountIdentity(t *testing.T) {
 						}
 					}
 					f := mountedFixture{files, map[string]string{"/main": "11", "/alias": "12", covered: "13"}}
-					got, _, err := cgroupMemory(f, 16<<30)
+					got, _, err := cgroupMemory(f, 16<<30, os.Getpid())
 					if tc.want == 0 {
 						if err == nil {
 							t.Fatalf("unverified capacity %d", got)
@@ -107,7 +107,7 @@ type mountSnapshots struct {
 
 func (f *mountSnapshots) ReadFile(name string) ([]byte, error) {
 	data, err := fs.ReadFile(f.FS, name)
-	if name == "proc/self/mountinfo" && err == nil {
+	if name == "proc/thread-self/mountinfo" && err == nil {
 		f.reads++
 		if f.unstable || f.reads == 1 {
 			data = append([]byte(fmt.Sprintf("%d 1 0:1 / /unused rw - tmpfs tmpfs rw\n", f.reads)), data...)
@@ -119,11 +119,11 @@ func (f *mountSnapshots) ReadFile(name string) ([]byte, error) {
 func TestCgroupMountSnapshotRetry(t *testing.T) {
 	for _, unstable := range []bool{false, true} {
 		f := &mountSnapshots{mountedFixture: mountedFixture{FS: fstest.MapFS{
-			"proc/self/cgroup":    {Data: []byte("0::/app")},
-			"proc/self/mountinfo": {Data: []byte("3 2 0:4 / /full rw - cgroup2 cgroup rw\n")},
-			"full/app/memory.max": {Data: []byte("512")},
+			"proc/thread-self/cgroup":    {Data: []byte("0::/app")},
+			"proc/thread-self/mountinfo": {Data: []byte("3 2 0:4 / /full rw - cgroup2 cgroup rw\n")},
+			"full/app/memory.max":        {Data: []byte("512")},
 		}}, unstable: unstable}
-		got, _, err := cgroupMemory(f, 8192)
+		got, _, err := cgroupMemory(f, 8192, os.Getpid())
 		if f.reads != 4 || unstable && (err == nil || got != 0) || !unstable && (err != nil || got != 512) {
 			t.Fatalf("unstable=%t, reads=%d, capacity=%d, error=%v", unstable, f.reads, got, err)
 		}
@@ -132,18 +132,18 @@ func TestCgroupMountSnapshotRetry(t *testing.T) {
 
 func TestCoveredMembershipEvidence(t *testing.T) {
 	files := fstest.MapFS{
-		"proc/self/cgroup":       {Data: []byte("0::/app")},
-		"proc/self/mountinfo":    {Data: []byte("3 2 0:4 /delegated /alias rw - cgroup2 cgroup rw\n")},
-		"alias/app/cgroup.procs": {Data: []byte(strconv.Itoa(os.Getpid()))},
-		"alias/app/memory.max":   {Data: []byte("512")},
-		"alias/memory.max":       {Data: []byte("max")},
+		"proc/thread-self/cgroup":    {Data: []byte("0::/app")},
+		"proc/thread-self/mountinfo": {Data: []byte("3 2 0:4 /delegated /alias rw - cgroup2 cgroup rw\n")},
+		"alias/app/cgroup.procs":     {Data: []byte(strconv.Itoa(os.Getpid()))},
+		"alias/app/memory.max":       {Data: []byte("512")},
+		"alias/memory.max":           {Data: []byte("max")},
 	}
 	f := mountedFixture{files, map[string]string{"/alias": "3", "/alias/app/cgroup.procs": "4"}}
-	if _, _, err := cgroupMemory(f, 8192); err == nil {
+	if _, _, err := cgroupMemory(f, 8192, os.Getpid()); err == nil {
 		t.Fatal("accepted membership from an unrelated mount")
 	}
 	files["alias/app/cgroup.threads"] = &fstest.MapFile{Data: []byte(strconv.Itoa(os.Getpid()))}
-	if got, _, err := cgroupMemory(f, 8192); got != 512 || err != nil {
+	if got, _, err := cgroupMemory(f, 8192, os.Getpid()); got != 512 || err != nil {
 		t.Fatalf("verified thread membership: %d %v", got, err)
 	}
 }
@@ -164,11 +164,11 @@ func (f deniedControlRead) openGroup(id, dir, name string) (fs.File, error) {
 
 func TestCgroupControlReadFailure(t *testing.T) {
 	f := deniedControlRead{mountedFixture{FS: fstest.MapFS{
-		"proc/self/cgroup":    {Data: []byte("0::/")},
-		"proc/self/mountinfo": {Data: []byte("3 2 0:4 / /full rw - cgroup2 cgroup rw\n")},
-		"full/memory.max":     {Data: []byte("512")},
+		"proc/thread-self/cgroup":    {Data: []byte("0::/")},
+		"proc/thread-self/mountinfo": {Data: []byte("3 2 0:4 / /full rw - cgroup2 cgroup rw\n")},
+		"full/memory.max":            {Data: []byte("512")},
 	}}}
-	if _, _, err := cgroupMemory(f, 8192); !errors.Is(err, fs.ErrPermission) {
+	if _, _, err := cgroupMemory(f, 8192, os.Getpid()); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("lost controller read failure: %v", err)
 	}
 }
