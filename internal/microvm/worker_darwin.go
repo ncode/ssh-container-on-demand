@@ -38,11 +38,11 @@ func CheckBackend() error {
 	return nil
 }
 
-func hostResourceLimits() (minCPU, maxCPU, minMemory, maxMemory uint64, err error) {
+func hostResourceLimits() (minCPU, maxCPU, minMemory, maxMemory uint64, source string, err error) {
 	return uint64(vz.VirtualMachineConfigurationMinimumAllowedCPUCount()),
 		uint64(vz.VirtualMachineConfigurationMaximumAllowedCPUCount()),
 		(vz.VirtualMachineConfigurationMinimumAllowedMemorySize() + mib - 1) / mib,
-		vz.VirtualMachineConfigurationMaximumAllowedMemorySize() / mib, nil
+		vz.VirtualMachineConfigurationMaximumAllowedMemorySize() / mib, "Virtualization.framework", nil
 }
 
 func dialGuestSSH(ctx context.Context, dialer *net.Dialer, socket string) (net.Conn, error) {

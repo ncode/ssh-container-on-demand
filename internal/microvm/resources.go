@@ -28,7 +28,7 @@ func rootFSSize(path string) (uint64, error) {
 }
 
 func (r Resources) resolve(rootfsBytes uint64) (Resources, error) {
-	minCPU, maxCPU, platformMinMemory, maxMemory, err := hostResourceLimits()
+	minCPU, maxCPU, platformMinMemory, maxMemory, source, err := hostResourceLimits()
 	if err != nil {
 		return Resources{}, err
 	}
@@ -47,7 +47,10 @@ func (r Resources) resolve(rootfsBytes uint64) (Resources, error) {
 	if r.MemoryMiB == 0 {
 		r.MemoryMiB = minMemory
 	}
-	if r.MemoryMiB < minMemory || r.MemoryMiB > maxMemory {
+	if r.MemoryMiB > maxMemory {
+		return Resources{}, fmt.Errorf("microvm.memory_mib requires %d MiB, effective maximum %d MiB (%s)", r.MemoryMiB, maxMemory, source)
+	}
+	if r.MemoryMiB < minMemory {
 		return Resources{}, fmt.Errorf("microvm.memory_mib must be 0 or between %d and %d with this image and disk setting", minMemory, maxMemory)
 	}
 	return r, nil

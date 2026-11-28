@@ -86,6 +86,8 @@ Set these optional values under `microvm:` in your config file:
 | `memory_mib` | `512` | RAM in MiB, assigned at boot. Use `0` for automatic sizing. RAM roots reserve space for page-rounded file contents, inode and directory metadata, guest startup and writable space. The tmpfs block limit uses half the assigned RAM. ARM64 Images with unspecified page size use a conservative 64 KiB estimate. |
 | `disk_size_mib` | `1024` | Capacity in MiB of the private sparse ext4 disk. Use `0` for a RAM-backed writable root instead. |
 
+On Linux, startup and worker launch compare each VM allocation with physical RAM and the tightest visible cgroup v1 or v2 hard memory limit, rounded down to MiB. A capacity error reports the requested allocation, ceiling and limiting source. Namespace boundaries can hide outer limits. Concurrent guests, backend overhead and other processes also consume memory, so admission does not reserve runtime headroom.
+
 The default login starts in `/home/shell`. If you set `username`, use that name in your SSH command. Each guest's hostname is picked from the [bundled Brazilian mythology list](internal/microvm/brazilian_mythology_names.txt), normalized for Linux and given a suffix to distinguish concurrent VMs, for example `pirarucu-2750431623`. This is the hostname you see inside the guest, not a new address to connect to.
 
 Cold OCI preparation allows up to 200,000 index entries and 256 MiB of accounted metadata, including temporary layer overlap. Relative symlinks that traverse above the guest root produce an image preparation error. The first start with this exporter rebuilds older cached archives by image digest.

@@ -29,12 +29,16 @@ func CheckBackend() error {
 	return kvm.Close()
 }
 
-func hostResourceLimits() (minCPU, maxCPU, minMemory, maxMemory uint64, err error) {
+func hostResourceLimits() (minCPU, maxCPU, minMemory, maxMemory uint64, source string, err error) {
 	var host unix.Sysinfo_t
 	if err := unix.Sysinfo(&host); err != nil {
-		return 0, 0, 0, 0, fmt.Errorf("read host memory capacity: %w", err)
+		return 0, 0, 0, 0, "", fmt.Errorf("read host memory capacity: %w", err)
 	}
-	return 1, uint64(min(runtime.NumCPU(), 255)), 512, uint64(host.Totalram) * uint64(host.Unit) / mib, nil
+	capacity, source, err := cgroupMemory(os.DirFS("/"), uint64(host.Totalram)*uint64(host.Unit))
+	if err != nil {
+		return 0, 0, 0, 0, "", fmt.Errorf("discover Linux memory capacity: %w", err)
+	}
+	return 1, uint64(min(runtime.NumCPU(), 255)), 512, capacity / mib, source, nil
 }
 
 func dialGuestSSH(ctx context.Context, dialer *net.Dialer, socket string) (net.Conn, error) {
