@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -19,6 +20,24 @@ func TestMain(m *testing.M) {
 		os.Args = append([]string{os.Args[0], "-test.run=^TestMicroVMWorkerHelper$", "--"}, os.Args[1:]...)
 	}
 	os.Exit(m.Run())
+}
+
+// The second connection wakes Accept after the first guest is already serving.
+type interruptedListener struct {
+	net.Listener
+	accepted int
+}
+
+func (l *interruptedListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		l.accepted++
+		if l.accepted == 2 {
+			c.Close()
+			return nil, &net.OpError{Op: "accept", Err: syscall.EMFILE}
+		}
+	}
+	return c, err
 }
 
 func TestServeDisposableGuests(t *testing.T) {
@@ -45,7 +64,7 @@ func TestServeDisposableGuests(t *testing.T) {
 	done := make(chan struct{})
 	var serveErr error
 	go func() {
-		serveErr = server.Serve(ctx, listener)
+		serveErr = server.Serve(ctx, &interruptedListener{Listener: listener})
 		close(done)
 	}()
 	t.Cleanup(func() {
@@ -81,6 +100,11 @@ func TestServeDisposableGuests(t *testing.T) {
 		return conn, strings.TrimSuffix(path, "\n")
 	}
 	first, firstDir := connect()
+	wake, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wake.Close()
 	second, secondDir := connect()
 	if firstDir == secondDir {
 		t.Fatal("guest state directories must be distinct")
@@ -243,5 +267,31 @@ func TestBootTimeout(t *testing.T) {
 	}
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("waitForSSH error = %v, want deadline exceeded", err)
+	}
+}
+
+type failedAccept struct {
+	net.Listener
+	err    error
+	cancel context.CancelFunc
+}
+
+func (l failedAccept) Accept() (net.Conn, error) {
+	if l.cancel != nil {
+		l.cancel()
+	}
+	return nil, l.err
+}
+func (l failedAccept) Close() error { return nil }
+
+func TestAcceptFailureShutdown(t *testing.T) {
+	server := &Server{maxConnections: 1}
+	if err := server.Serve(t.Context(), failedAccept{err: syscall.EINVAL}); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("permanent accept error: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if err := server.Serve(ctx, failedAccept{err: syscall.ENFILE, cancel: cancel}); err != nil {
+		t.Fatal(err)
 	}
 }

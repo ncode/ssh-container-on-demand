@@ -120,14 +120,30 @@ func (s *Server) serve(ctx context.Context, listener net.Listener, start func(*e
 		listener.Close()
 	}()
 	slots := make(chan struct{}, s.maxConnections)
+	var retry time.Duration
 	for {
 		client, err := listener.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
+			var temporary net.Error
+			if errors.As(err, &temporary) && temporary.Temporary() {
+				if retry == 0 {
+					retry = 5 * time.Millisecond
+				} else {
+					retry = min(2*retry, time.Second)
+				}
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-time.After(retry):
+					continue
+				}
+			}
 			return err
 		}
+		retry = 0
 		select {
 		case slots <- struct{}{}:
 			active.Add(1)
