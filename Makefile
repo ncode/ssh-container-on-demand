@@ -39,7 +39,7 @@ test-vm:
 	@binary="$(BINARY)"; kernel="$(VM_KERNEL)"; \
 	case "$$binary" in /*) ;; *) binary="$$PWD/$$binary";; esac; \
 	case "$$kernel" in /*) ;; *) kernel="$$PWD/$$kernel";; esac; \
-	$(HOST_ENV) SSHVM_TEST_BINARY="$$binary" SSHVM_TEST_KERNEL="$$kernel" SSHVM_TEST_IMAGE="$(VM_IMAGE)" go test -count=1 -v -run '^(TestRealGuestSessions|TestPackagedKernelPreflight)$$' ./internal/microvm
+	$(HOST_ENV) SSHVM_TEST_BINARY="$$binary" SSHVM_TEST_KERNEL="$$kernel" SSHVM_TEST_IMAGE="$(VM_IMAGE)" python3 scripts/test-vm.py
 
 release-check:
 	@test "$(GOOS)/$(GOARCH)" = "$$(go env GOHOSTOS)/$$(go env GOHOSTARCH)" || { echo 'release-check requires a native build'; exit 1; }

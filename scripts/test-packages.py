@@ -25,7 +25,7 @@ def check(work):
     src.mkdir()
     files = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "-z",
                                      "--", "Makefile", "main.go", "go.mod", "go.sum", "cmd",
-                                     "internal", "virtualization.entitlements"]).split(b"\0")
+                                     "internal", "scripts", "virtualization.entitlements"]).split(b"\0")
     for filename in filter(None, files):
         p = Path(os.fsdecode(filename))
         (src / p.parent).mkdir(exist_ok=True, parents=True)
@@ -41,8 +41,10 @@ def check(work):
 for last do :; done
 if [ "$1" = test ] && [ -n "$EXPECTED_KERNEL" ]; then
     cd / || exit 1
-    test "$SSHVM_TEST_KERNEL" -ef "$EXPECTED_KERNEL" && test "$SSHVM_TEST_BINARY" -ef "$EXPECTED_BINARY"
-    exit $?
+    test "$SSHVM_TEST_KERNEL" -ef "$EXPECTED_KERNEL" || exit 1
+    test "$SSHVM_TEST_BINARY" -ef "$EXPECTED_BINARY" || exit 1
+    cat "$EXPECTED_RESULTS"
+    exit "${EXPECTED_EXIT:-0}"
 fi
 if [ -n "$GATE" ] && [ "$1" = build ] && [ "$last" = . ]; then
     touch "$GATE/$GOARCH.ready"
@@ -89,11 +91,38 @@ exec "$REAL_GO" "$@"
     fixtures.mkdir()
     kernel, binary = fixtures / "guest kernel", fixtures / "test service"
     kernel.touch()
+    package = subprocess.check_output([real_go, "list", "-f", "{{.ImportPath}}", "./internal/microvm"],
+                                      cwd=src, env=dict(env, GOOS="linux", GOARCH="amd64"), text=True).strip()
+    required = ["TestPackagedKernelPreflight", "TestRealGuestSessions",
+                "TestRealGuestSessions/ext4", "TestRealGuestSessions/ram"]
+    passes = [dict(Action="pass", Package=package, Test=name) for name in required]
+    results = work / "events.jsonl"
+
+    def events(records):
+        results.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+    events(passes)
     for relative in (True, False):
         inputs = [p.relative_to(src) if relative else p for p in (kernel, binary)]
         subprocess.run(["make", "test-vm", "GOOS=linux", "GOARCH=amd64", "VM_IMAGE=fixture",
                         "VM_KERNEL=" + str(inputs[0]), "BINARY=" + str(inputs[1])], cwd=src,
-                       env=dict(env, GATE="", EXPECTED_KERNEL=str(kernel), EXPECTED_BINARY=str(binary)), check=True)
+                       env=dict(env, GATE="", EXPECTED_KERNEL=str(kernel), EXPECTED_BINARY=str(binary),
+                                EXPECTED_RESULTS=str(results)), check=True)
+    for description, records, status in [
+        ("no tests", [], 0),
+        *[(name, [r for r in passes if r["Test"] != name], 0) for name in required],
+        ("skipped RAM", passes[:-1] + [dict(passes[-1], Action="skip")], 0),
+        ("wrong package", [dict(r, Package="unrelated") for r in passes], 0),
+        ("test process failed", passes, 1),
+    ]:
+        events(records)
+        result = subprocess.run(["make", "test-vm", "GOOS=linux", "GOARCH=amd64",
+                                 "BINARY=" + str(binary), "VM_KERNEL=" + str(kernel), "VM_IMAGE=fixture"],
+                                cwd=src, env=dict(env, EXPECTED_KERNEL=str(kernel), EXPECTED_BINARY=str(binary),
+                                                  EXPECTED_RESULTS=str(results), EXPECTED_EXIT=str(status)),
+                                capture_output=True, text=True)
+        if result.returncode == 0:
+            raise AssertionError("accepted incomplete VM test run: " + description)
     # Use actual amd64 hosts with a missing guest and a substituted arm64 guest.
     env = dict(os.environ, GOOS="linux", GOARCH="amd64", CGO_ENABLED="0")
     overlay = work / "wrong.json"
