@@ -22,11 +22,12 @@ import (
 	"io"
 	"io/fs"
 	"maps"
-	"math"
 	"os"
 	"path"
 	"slices"
 	"sort"
+
+	"github.com/ncode/ssh-container-on-demand/internal/guestconfig"
 )
 
 type directoryMetadata struct {
@@ -64,7 +65,10 @@ func finalizeRootFS(src io.Reader, dir string) error {
 			}
 			dirs[parent] = directoryMetadata{mode: 0755}
 		}
-		if header.Uid < 0 || header.Gid < 0 || uint64(header.Uid) >= math.MaxUint32 || uint64(header.Gid) >= math.MaxUint32 {
+		if header.Typeflag == tar.TypeLink {
+			continue // The data-bearing entry owns the metadata for the shared inode.
+		}
+		if !guestconfig.ValidOwnership(header.Uid, header.Gid) {
 			return fmt.Errorf("invalid numeric ownership for %q", name)
 		}
 		mode := os.FileMode(header.Mode) & os.ModePerm
@@ -83,8 +87,6 @@ func finalizeRootFS(src io.Reader, dir string) error {
 					return fmt.Errorf("restore mode for %q: %w", name, err)
 				}
 			}
-		case tar.TypeLink:
-			// The data-bearing entry owns the metadata for the shared inode.
 		default:
 			return fmt.Errorf("unsupported OCI tar entry type %d for %q", header.Typeflag, name)
 		}

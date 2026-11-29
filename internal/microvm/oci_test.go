@@ -435,3 +435,54 @@ func TestRejectEntryBeneathNonDirectory(t *testing.T) {
 		t.Fatalf("inconsistent final tree: %v", err)
 	}
 }
+
+func TestFinalArchiveOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		uid, gid int64
+		valid    bool
+	}{
+		{"negative-user", -1, 0, false}, {"negative-group", 0, -1, false},
+		{"reserved-user", 4294967295, 0, false}, {"reserved-group", 0, 4294967295, false},
+		{"boundaries", 0, 4294967294, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			uid, gid := int(tc.uid), int(tc.gid)
+			if int64(uid) != tc.uid || int64(gid) != tc.gid {
+				t.Skip("tar header ID exceeds native int")
+			}
+			layer := testLayer(t, tar.Header{Name: "record", Uid: uid, Gid: gid})
+			img, err := mutate.AppendLayers(empty.Image, layer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(err error) {
+				t.Helper()
+				if tc.valid && err != nil || !tc.valid && (err == nil || !strings.Contains(err.Error(), "record") || !strings.Contains(err.Error(), "ownership")) {
+					t.Errorf("unexpected ownership result: %v", err)
+				}
+			}
+			check(exportRootFS(t.Context(), img, io.Discard))
+			raw, err := layer.Uncompressed()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			data, err := io.ReadAll(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = readFinalArchive(t.Context(), bytes.NewReader(data))
+			check(err)
+			if !tc.valid {
+				img, err = mutate.AppendLayers(img, testLayer(t, tar.Header{Name: ".wh.record"}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := exportRootFS(t.Context(), img, io.Discard); err != nil {
+					t.Fatalf("removed entry: %v", err)
+				}
+			}
+		})
+	}
+}

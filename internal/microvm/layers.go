@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/ncode/ssh-container-on-demand/internal/guestconfig"
 )
 
 const maxIndexEntries = 200_000
@@ -36,7 +37,7 @@ func exportRootFS(ctx context.Context, img v1.Image, out io.Writer) error {
 			return fmt.Errorf("apply OCI layer %d (metadata limits %d entries, %d MiB): %w", i+1, maxIndexEntries, maxIndexBytes>>20, err)
 		}
 	}
-	if err := validateFinalNames(ctx, files); err != nil {
+	if err := validateFinalEntries(ctx, files); err != nil {
 		return err
 	}
 	return writeImageTar(ctx, out, files, layers)
@@ -178,10 +179,13 @@ func ensureImageDirs(files map[string]*imageEntry, dir string, layer int, budget
 	return nil
 }
 
-func validateFinalNames(ctx context.Context, files map[string]*imageEntry) error {
+func validateFinalEntries(ctx context.Context, files map[string]*imageEntry) error {
 	for name, entry := range files {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if name != "." && !guestconfig.ValidOwnership(entry.header.Uid, entry.header.Gid) {
+			return fmt.Errorf("invalid numeric ownership for %q (uid %d, gid %d)", name, entry.header.Uid, entry.header.Gid)
 		}
 		// The index includes every implicit directory as a separate entry.
 		if n := len(path.Base(name)); n > 255 {
@@ -249,7 +253,7 @@ func readFinalArchive(ctx context.Context, f io.ReaderAt) (map[string]*imageEntr
 			}
 		}
 	}
-	return files, validateFinalNames(ctx, files)
+	return files, validateFinalEntries(ctx, files)
 }
 
 func hiddenByLayer(name string, additions map[string]*imageEntry, deleted, opaque map[string]bool) bool {

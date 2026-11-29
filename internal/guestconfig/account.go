@@ -24,3 +24,8 @@ func (a Account) Validate() error {
 }
 
 func (a Account) Home() string { return "/home/" + a.Username }
+
+// ValidOwnership reports whether both tar IDs represent Linux inode owners.
+func ValidOwnership(uid, gid int) bool {
+	return uint64(uid) < math.MaxUint32 && uint64(gid) < math.MaxUint32
+}
