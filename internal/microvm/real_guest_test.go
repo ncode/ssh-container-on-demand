@@ -7,6 +7,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -15,6 +17,7 @@ import (
 	"log"
 	"maps"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -26,9 +29,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
@@ -759,22 +764,55 @@ func (s *packagedService) authenticate(t *testing.T, conn net.Conn) *ssh.Client 
 	return client
 }
 
+func TestPrivateAcceptanceFixture(t *testing.T) {
+	password := rand.Text()
+	h := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != "reader" || pass != password {
+			w.Header().Set("WWW-Authenticate", `Basic realm="fixture"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+	repo, err := name.NewRepository(host + "/fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{Architecture: runtime.GOARCH, OS: "linux", RootFS: v1.RootFS{Type: "layers"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := base.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := repo.Digest(digest.String())
+	if err := remote.Write(ref, base, remote.WithAuth(&authn.Basic{Username: "reader", Password: password})); err != nil {
+		t.Fatal(err)
+	}
+	config := t.TempDir()
+	t.Setenv("DOCKER_CONFIG", config)
+	configPath := filepath.Join(config, "config.json")
+	writeFixtureJSON(t, configPath, map[string]any{"auths": map[string]any{}})
+	if _, err := resolveOCIImage(t.Context(), ref.Name()); err == nil {
+		t.Fatal("private base accepted without credentials")
+	}
+	auth := base64.StdEncoding.EncodeToString([]byte("reader:" + password))
+	writeFixtureJSON(t, configPath, map[string]any{"auths": map[string]any{host: map[string]string{"auth": auth}}})
+	if fixture := realGuestImage(t, t.Context(), ref.Name(), t.TempDir()); fixture == ref.Name() {
+		t.Fatal("expected a derived fixture")
+	}
+}
+
 func realGuestImage(t *testing.T, ctx context.Context, reference, scratch string) string {
 	t.Helper()
-	ref, err := name.ParseReference(reference)
-	if err != nil {
-		t.Fatal(err)
-	}
-	image, err := remote.Image(ref, remote.WithContext(ctx), remote.WithPlatform(v1.Platform{OS: "linux", Architecture: runtime.GOARCH}))
+	image, err := resolveOCIImage(ctx, reference)
 	if err != nil {
 		t.Fatalf("load VM_IMAGE: %v", err)
-	}
-	config, err := image.ConfigFile()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if config.OS != "linux" || config.Architecture != runtime.GOARCH {
-		t.Fatalf("VM_IMAGE is %s/%s, expected linux/%s", config.OS, config.Architecture, runtime.GOARCH)
 	}
 	probe := filepath.Join(scratch, "pty-probe")
 	build := exec.CommandContext(ctx, "go", "build", "-trimpath", "-ldflags=-s -w", "-o", probe, "./testdata/ptyprobe")

@@ -39,20 +39,9 @@ import (
 func PrepareOCI(ctx context.Context, reference string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	ref, err := name.ParseReference(reference)
+	img, err := resolveOCIImage(ctx, reference)
 	if err != nil {
-		return "", fmt.Errorf("microvm.image: %w", err)
-	}
-	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain), remote.WithPlatform(v1.Platform{OS: "linux", Architecture: runtime.GOARCH}))
-	if err != nil {
-		return "", fmt.Errorf("resolve OCI image: %w", err)
-	}
-	imageConfig, err := img.ConfigFile()
-	if err != nil {
-		return "", fmt.Errorf("read OCI image config: %w", err)
-	}
-	if imageConfig.OS != "linux" || imageConfig.Architecture != runtime.GOARCH {
-		return "", fmt.Errorf("microvm.image must target linux/%s, got %s/%s", runtime.GOARCH, imageConfig.OS, imageConfig.Architecture)
+		return "", err
 	}
 	digest, err := img.Digest()
 	if err != nil {
@@ -63,6 +52,25 @@ func PrepareOCI(ctx context.Context, reference string) (string, error) {
 		return "", err
 	}
 	return prepareCachedRootFS(ctx, cache, img, digest)
+}
+
+func resolveOCIImage(ctx context.Context, reference string) (v1.Image, error) {
+	ref, err := name.ParseReference(reference)
+	if err != nil {
+		return nil, fmt.Errorf("microvm.image: %w", err)
+	}
+	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain), remote.WithPlatform(v1.Platform{OS: "linux", Architecture: runtime.GOARCH}))
+	if err != nil {
+		return nil, fmt.Errorf("resolve OCI image: %w", err)
+	}
+	imageConfig, err := img.ConfigFile()
+	if err != nil {
+		return nil, fmt.Errorf("read OCI image config: %w", err)
+	}
+	if imageConfig.OS != "linux" || imageConfig.Architecture != runtime.GOARCH {
+		return nil, fmt.Errorf("microvm.image must target linux/%s, got %s/%s", runtime.GOARCH, imageConfig.OS, imageConfig.Architecture)
+	}
+	return img, nil
 }
 
 func prepareCachedRootFS(ctx context.Context, cache string, img v1.Image, digest v1.Hash) (result string, err error) {
