@@ -486,3 +486,44 @@ func TestFinalArchiveOwnership(t *testing.T) {
 		})
 	}
 }
+
+func TestCachedTarTermination(t *testing.T) {
+	var archive bytes.Buffer
+	writer := tar.NewWriter(&archive)
+	payload := make([]byte, 1025)
+	if err := writer.WriteHeader(&tar.Header{Name: "zeros", Mode: 0644, Size: int64(len(payload))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	full := archive.Bytes()
+	for _, tc := range []struct {
+		name  string
+		data  []byte
+		valid bool
+	}{
+		{"complete", full, true},
+		{"empty", make([]byte, 1024), true},
+		{"one empty block", make([]byte, 512), false},
+		{"zero payload and padding", full[:len(full)-1024], false},
+		{"one terminator", full[:len(full)-512], false},
+		{"short payload", full[:1024], false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "rootfs.tar")
+			if err := os.WriteFile(p, tc.data, 0400); err != nil {
+				t.Fatal(err)
+			}
+			f := openTestArchive(t, p)
+			_, ramErr := planRAMRoot(t.Context(), f, 4096)
+			_, diskErr := planRootDisk(t.Context(), f, 512)
+			if (ramErr == nil) != tc.valid || (diskErr == nil) != tc.valid {
+				t.Errorf("valid = %v, RAM = %v, ext4 = %v", tc.valid, ramErr, diskErr)
+			}
+		})
+	}
+}

@@ -211,11 +211,22 @@ func validateSymlink(name string, h *tar.Header) error {
 	return nil
 }
 
+// The exporter writes two zero blocks. Only tar.Reader may signal a clean EOF.
+type cachedTarInput struct{ *io.SectionReader }
+
+func (r cachedTarInput) Read(p []byte) (int, error) {
+	n, err := r.SectionReader.Read(p)
+	if err == io.EOF {
+		err = fmt.Errorf("truncated cached tar: %w", io.ErrUnexpectedEOF)
+	}
+	return n, err
+}
+
 // Flattened archives can contain forward hard links, including in older caches.
 func readFinalArchive(ctx context.Context, f io.ReaderAt) (map[string]*imageEntry, error) {
 	files := make(map[string]*imageEntry)
 	budget := indexBudget{maxIndexEntries, maxIndexBytes}
-	reader := tar.NewReader(io.NewSectionReader(f, 0, maxRootFSBytes))
+	reader := tar.NewReader(cachedTarInput{io.NewSectionReader(f, 0, maxRootFSBytes)})
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err

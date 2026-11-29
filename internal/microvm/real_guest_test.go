@@ -118,14 +118,16 @@ func TestRealGuestSessions(t *testing.T) {
 				}
 				path := paths[0]
 				replacement := filepath.Join(filepath.Dir(path), "replacement")
-				if err := os.WriteFile(replacement, bytes.Repeat([]byte{'x'}, 512), 0400); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Rename(replacement, path); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := launchService(t, ctx, binary, kernel, fixture, home, disk, 768, 1); err == nil || !strings.Contains(err.Error(), "tar") {
-					t.Fatalf("fresh service accepted replacement: %v", err)
+				for _, invalid := range [][]byte{bytes.Repeat([]byte{'x'}, 512), make([]byte, 512)} {
+					if err := os.WriteFile(replacement, invalid, 0400); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Rename(replacement, path); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := launchService(t, ctx, binary, kernel, fixture, home, disk, 768, 1); err == nil || !strings.Contains(err.Error(), "tar") {
+						t.Fatalf("fresh service accepted replacement: %v", err)
+					}
 				}
 				a := s.connect(t)
 				if err := os.Remove(path); err != nil {
