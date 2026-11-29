@@ -53,16 +53,24 @@ type Server struct {
 	bootTimeout    time.Duration
 }
 
+// ValidateAdmission checks the service flags that are independent of boot inputs.
+func ValidateAdmission(maxConnections int, bootTimeout time.Duration) error {
+	if maxConnections < 1 {
+		return errors.New("max-connections must be positive")
+	}
+	if bootTimeout <= 0 {
+		return errors.New("boot-timeout must be positive")
+	}
+	return nil
+}
+
 // NewServer validates the shared root filesystem and resolves the worker executable before serving.
 func NewServer(ctx context.Context, image, kernel, initrd *os.File, resources Resources, maxConnections int, bootTimeout time.Duration) (*Server, error) {
 	if image == nil {
 		return nil, errors.New("cached root filesystem path is empty")
 	}
-	if maxConnections < 1 {
-		return nil, errors.New("max-connections must be positive")
-	}
-	if bootTimeout <= 0 {
-		return nil, errors.New("boot-timeout must be positive")
+	if err := ValidateAdmission(maxConnections, bootTimeout); err != nil {
+		return nil, err
 	}
 	size, err := rootFSSize(image)
 	if err != nil {

@@ -45,6 +45,9 @@ func init() {
 		Short: "Start a Linux microVM per SSH connection",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
+			if err := microvm.ValidateAdmission(maxConnections, bootTimeout); err != nil {
+				return err
+			}
 			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer cancel()
 			kernel, err := microvm.OpenKernel(viper.GetString("microvm.kernel.path"))

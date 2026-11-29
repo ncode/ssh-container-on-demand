@@ -56,6 +56,30 @@ func TestServeConfigDiagnostics(t *testing.T) {
 	})
 }
 
+func TestServeAdmissionFlags(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(config, []byte("microvm: {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ flag, want string }{
+		{"--max-connections=0", "max-connections must be positive"},
+		{"--max-connections=-1", "max-connections must be positive"},
+		{"--boot-timeout=0", "boot-timeout must be positive"},
+		{"--boot-timeout=-1s", "boot-timeout must be positive"},
+		{"--max-connections=1", "microvm.kernel.path"},
+		{"--boot-timeout=1s", "microvm.kernel.path"},
+	} {
+		t.Run(tc.flag, func(t *testing.T) {
+			command := exec.Command(os.Args[0], "-test.run=^TestServeCLIHelper$", "--", "--config", config, "serve", tc.flag)
+			command.Env = append(os.Environ(), "SSHVM_TEST_CLI=1", "MICROVM.KERNEL.PATH=")
+			output, err := command.CombinedOutput()
+			if err == nil || !strings.Contains(string(output), tc.want) {
+				t.Fatalf("want %q, got %s (%v)", tc.want, output, err)
+			}
+		})
+	}
+}
+
 func TestServeCLIHelper(t *testing.T) {
 	if os.Getenv("SSHVM_TEST_CLI") == "" {
 		return
