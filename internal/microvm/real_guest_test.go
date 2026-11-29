@@ -832,11 +832,12 @@ func realGuestImage(t *testing.T, ctx context.Context, reference, scratch string
 		header tar.Header
 		data   []byte
 	}{
+		{tar.Header{Name: "var/work", Typeflag: tar.TypeDir, Mode: 0755, ModTime: time.Unix(946684801, 0)}, nil},
 		{tar.Header{Name: "var/work/only", Mode: 0644}, nil},
 		{tar.Header{Name: "var/old", Mode: 0644}, nil},
 		{tar.Header{Name: "tmp", Typeflag: tar.TypeDir, Mode: 01777}, nil},
 		{tar.Header{Name: "bin/sshvm-pty-probe", Mode: 0755}, program},
-		{tar.Header{Name: "var/sshvm-owner", Mode: 0640, Uid: 123, Gid: 456}, []byte("owned\n")},
+		{tar.Header{Name: "var/sshvm-owner", Mode: 0640, ModTime: time.Unix(946684800, 0), Uid: 123, Gid: 456}, []byte("owned\n")},
 	} {
 		entry.header.Size = int64(len(entry.data))
 		if err := writer.WriteHeader(&entry.header); err != nil {
@@ -980,6 +981,10 @@ func checkRealGuest(t *testing.T, client *ssh.Client) {
 	output, err := realGuestCommand(client, "set -e; test -d /var/work; test ! -e /var/work/only; test \"$(readlink /var/old)\" = sshvm-owner; id -u; id -g; pwd; touch smoke; test ! -w /bin/sshvm-pty-probe; stat -c '%u:%g %a' /bin/sshvm-pty-probe /tmp /var/sshvm-owner")
 	if err != nil || output != "1000\n1000\n/home/shell\n0:0 755\n0:0 1777\n123:456 640" {
 		t.Fatalf("guest identity and filesystem metadata = %q, %v", output, err)
+	}
+	times, err := realGuestCommand(client, "stat -c %Y /var/sshvm-owner /var/work")
+	if err != nil || times != "946684800\n946684801" {
+		t.Fatalf("image modification times = %q, %v", times, err)
 	}
 	terminal, err := client.NewSession()
 	if err != nil {

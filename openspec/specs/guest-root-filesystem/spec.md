@@ -182,3 +182,17 @@ The host SHALL reject final inode owners outside the guest-supported range from 
 
 - **WHEN** invalid ownership is removed by a later layer or surviving owners are at either supported boundary
 - **THEN** ownership validation permits the final filesystem
+
+### Requirement: Regular files and directories retain image modification times
+
+The guest SHALL restore archived modification times for regular files and explicitly archived directories in both storage modes, including the shared inode of a hard-linked file.
+
+#### Scenario: Timestamp-dependent files
+
+- **WHEN** a source file and its generated target carry distinct image modification times
+- **THEN** their original chronological order and filesystem-supported precision are preserved
+
+#### Scenario: Directory and hard link
+
+- **WHEN** a directory has children and two paths refer to the same regular inode
+- **THEN** the directory retains its image time and both file names report the data-bearing entry’s time

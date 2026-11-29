@@ -26,6 +26,7 @@ import (
 	"path"
 	"slices"
 	"sort"
+	"time"
 
 	"github.com/ncode/ssh-container-on-demand/internal/guestconfig"
 )
@@ -33,6 +34,7 @@ import (
 type directoryMetadata struct {
 	uid, gid int
 	mode     os.FileMode
+	modTime  time.Time
 }
 
 // finalizeRootFS runs after the unprivileged extractor exits and before SSH starts.
@@ -77,7 +79,7 @@ func finalizeRootFS(src io.Reader, dir string) error {
 			if header.Mode&01000 != 0 {
 				mode |= os.ModeSticky
 			}
-			dirs[name] = directoryMetadata{uid: header.Uid, gid: header.Gid, mode: mode}
+			dirs[name] = directoryMetadata{uid: header.Uid, gid: header.Gid, mode: mode, modTime: header.ModTime}
 		case tar.TypeReg, tar.TypeRegA, tar.TypeSymlink:
 			if err := root.Lchown(name, header.Uid, header.Gid); err != nil {
 				return fmt.Errorf("restore ownership for %q: %w", name, err)
@@ -85,6 +87,9 @@ func finalizeRootFS(src io.Reader, dir string) error {
 			if header.Typeflag != tar.TypeSymlink {
 				if err := root.Chmod(name, mode); err != nil {
 					return fmt.Errorf("restore mode for %q: %w", name, err)
+				}
+				if err := root.Chtimes(name, time.Time{}, header.ModTime); err != nil {
+					return fmt.Errorf("restore mtime for %q: %w", name, err)
 				}
 			}
 		default:
@@ -107,6 +112,11 @@ func finalizeRootFS(src io.Reader, dir string) error {
 		}
 		if err := root.Chmod(name, metadata.mode); err != nil {
 			return fmt.Errorf("restore directory mode for %q: %w", name, err)
+		}
+		if !metadata.modTime.IsZero() {
+			if err := root.Chtimes(name, time.Time{}, metadata.modTime); err != nil {
+				return fmt.Errorf("restore directory mtime for %q: %w", name, err)
+			}
 		}
 	}
 	return nil

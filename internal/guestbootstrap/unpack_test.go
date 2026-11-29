@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestFinalizeRootFSMetadata(t *testing.T) {
@@ -20,10 +21,13 @@ func TestFinalizeRootFSMetadata(t *testing.T) {
 	if uid == 0 {
 		uid, gid = 123, 456
 	}
+	built := time.Unix(946684800, 123456000)
+	source := built.Add(time.Hour)
 	data := archive(t,
 		entry{header: tar.Header{Name: "tmp", Typeflag: tar.TypeDir, Mode: 01777, Uid: os.Geteuid(), Gid: os.Getegid()}},
-		entry{header: tar.Header{Name: "bin", Typeflag: tar.TypeDir, Mode: 0755, Uid: os.Geteuid(), Gid: os.Getegid()}},
-		entry{header: tar.Header{Name: "bin/tool", Mode: 06755, Uid: uid, Gid: gid}, data: "file"},
+		entry{header: tar.Header{Name: "bin", Format: tar.FormatPAX, ModTime: built, Typeflag: tar.TypeDir, Mode: 0755, Uid: os.Geteuid(), Gid: os.Getegid()}},
+		entry{header: tar.Header{Name: "bin/source", Format: tar.FormatPAX, ModTime: source, Mode: 0644, Uid: uid, Gid: gid}},
+		entry{header: tar.Header{Name: "bin/tool", Format: tar.FormatPAX, ModTime: built, Mode: 06755, Uid: uid, Gid: gid}, data: "file"},
 		entry{header: tar.Header{Name: "alias", Typeflag: tar.TypeLink, Linkname: "bin/tool"}},
 		entry{header: tar.Header{Name: "symlink", Typeflag: tar.TypeSymlink, Linkname: "bin/tool", Uid: os.Geteuid(), Gid: os.Getegid()}},
 	)
@@ -49,6 +53,11 @@ func TestFinalizeRootFSMetadata(t *testing.T) {
 	tool, alias := lstat("bin/tool"), lstat("alias")
 	if !os.SameFile(tool, alias) || tool.Mode() != 0755 {
 		t.Errorf("tool mode = %v, alias points to same inode = %v", tool.Mode(), os.SameFile(tool, alias))
+	}
+	for name, want := range map[string]time.Time{"bin": built, "bin/tool": built, "bin/source": source, "alias": built} {
+		if got := lstat(name).ModTime(); !got.Equal(want) {
+			t.Errorf("%s mtime = %v, want %v", name, got, want)
+		}
 	}
 	owner := tool.Sys().(*syscall.Stat_t)
 	if int(owner.Uid) != uid || int(owner.Gid) != gid {
