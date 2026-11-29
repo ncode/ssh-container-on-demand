@@ -1,3 +1,5 @@
+//go:build linux || (darwin && cgo)
+
 package microvm
 
 import (
@@ -9,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -34,7 +37,11 @@ func (l *interruptedListener) Accept() (net.Conn, error) {
 		l.accepted++
 		if l.accepted == 2 {
 			c.Close()
-			return nil, &net.OpError{Op: "accept", Err: syscall.EMFILE}
+			cause := syscall.EMFILE
+			if runtime.GOOS == "linux" {
+				cause = syscall.EHOSTUNREACH
+			}
+			return nil, &net.OpError{Op: "accept", Err: os.NewSyscallError("accept", cause)}
 		}
 	}
 	return c, err
@@ -214,6 +221,15 @@ func TestMicroVMWorkerHelper(t *testing.T) {
 		}
 		defer conn.Close()
 		conn.SetDeadline(time.Now().Add(10 * time.Second))
+		if runtime.GOOS == "linux" {
+			line, err := bufio.NewReader(conn).ReadString('\n')
+			if err != nil || line != "CONNECT 22\n" {
+				return fmt.Errorf("vsock request %q: %v", line, err)
+			}
+			if _, err := io.WriteString(conn, "OK 123\n"); err != nil {
+				return err
+			}
+		}
 		if _, err := io.WriteString(conn, "SSH-testvm\r\n"); err != nil {
 			t.Fatal(err)
 		}

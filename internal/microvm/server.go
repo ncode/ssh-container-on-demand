@@ -128,7 +128,7 @@ func (s *Server) serve(ctx context.Context, listener net.Listener, start func(*e
 				return nil
 			}
 			var temporary net.Error
-			if errors.As(err, &temporary) && temporary.Temporary() {
+			if (errors.As(err, &temporary) && temporary.Temporary()) || pendingAcceptError(err) {
 				if retry == 0 {
 					retry = 5 * time.Millisecond
 				} else {
