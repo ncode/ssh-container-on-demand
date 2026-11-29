@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -490,5 +491,57 @@ func TestCancelledHostKeyPublication(t *testing.T) {
 	}
 	if !maps.Equal(before, cacheSnapshot(t, dir)) {
 		t.Fatal("cancelled waiter published a key")
+	}
+}
+
+func TestHostKeyPublicationBarriers(t *testing.T) {
+	for _, recovered := range []bool{false, true} {
+		for _, failAt := range []int{1, 2, 3} {
+			t.Run(fmt.Sprintf("recovered-%t-fail-%d", recovered, failAt), func(t *testing.T) {
+				dir := t.TempDir()
+				var identity bytes.Buffer
+				if err := generateHostKey(&identity); err != nil {
+					t.Fatal(err)
+				}
+				if recovered {
+					if err := os.WriteFile(filepath.Join(dir, pendingKey), identity.Bytes(), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				calls := 0
+				flush := func(f *os.File) error {
+					calls++
+					info, err := f.Stat()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if info.IsDir() != (calls > 1) {
+						t.Fatalf("unexpected sync target %s at %d", f.Name(), calls)
+					}
+					_, err = os.Stat(filepath.Join(dir, canonicalKey))
+					if (err == nil) != (calls == 3) {
+						t.Fatalf("canonical visibility at flush %d: %v", calls, err)
+					}
+					if calls == failAt {
+						return syscall.EIO
+					}
+					return f.Sync()
+				}
+				gen := func(w io.Writer) error {
+					if recovered {
+						t.Fatal("replaced recovered candidate")
+					}
+					_, err := w.Write(identity.Bytes())
+					return err
+				}
+				if _, err := publishHostKeyWithSync(t.Context(), dir, gen, flush); !errors.Is(err, syscall.EIO) {
+					t.Fatalf("flush error: %v", err)
+				}
+				got, err := stableHostKey(t.Context(), dir)
+				if err != nil || !bytes.Equal(got, identity.Bytes()) {
+					t.Fatalf("retry lost identity: %v", err)
+				}
+			})
+		}
 	}
 }

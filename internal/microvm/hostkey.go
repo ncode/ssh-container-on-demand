@@ -88,6 +88,10 @@ func stableHostKey(ctx context.Context, cache string) ([]byte, error) {
 }
 
 func publishHostKey(ctx context.Context, cache string, generate func(io.Writer) error) ([]byte, error) {
+	return publishHostKeyWithSync(ctx, cache, generate, (*os.File).Sync)
+}
+
+func publishHostKeyWithSync(ctx context.Context, cache string, generate func(io.Writer) error, syncFile func(*os.File) error) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -132,6 +136,22 @@ func publishHostKey(ctx context.Context, cache string, generate func(io.Writer) 
 			return nil, err
 		}
 	}
+	// Persist the recovery name before exposing the canonical name to lock-free readers.
+	candidate, err := privateKeyFile(pending, os.O_RDONLY, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := errors.Join(syncFile(candidate), candidate.Close()); err != nil {
+		return nil, fmt.Errorf("sync SSH host key candidate: %w", err)
+	}
+	dir, err := os.Open(cache)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	if err := syncFile(dir); err != nil {
+		return nil, fmt.Errorf("sync SSH host key recovery entry: %w", err)
+	}
 	if err := renameNoReplace(unix.AT_FDCWD, pending, path); err != nil {
 		if !errors.Is(err, os.ErrExist) {
 			return nil, fmt.Errorf("publish SSH host key: %w", err)
@@ -140,7 +160,16 @@ func publishHostKey(ctx context.Context, cache string, generate func(io.Writer) 
 		if err != nil {
 			return nil, err
 		}
-		return winner, os.Remove(pending)
+		if err := os.Remove(pending); err != nil {
+			return nil, err
+		}
+		if err := syncFile(dir); err != nil {
+			return nil, fmt.Errorf("sync SSH host key directory: %w", err)
+		}
+		return winner, nil
+	}
+	if err := syncFile(dir); err != nil {
+		return nil, fmt.Errorf("sync SSH host key directory: %w", err)
 	}
 	return readHostKey(path, false)
 }
