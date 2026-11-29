@@ -75,6 +75,7 @@ func TestRealGuestSessions(t *testing.T) {
 				t.Fatal(err)
 			}
 			client := svc.connect(t)
+			t.Run("exit-signal", func(t *testing.T) { checkExitSignal(t, client) })
 			checkRealGuest(t, client)
 			checkTerminalDrain(t, client)
 			if mode.disk == 0 {
@@ -880,6 +881,38 @@ func checkWritableRootIsolation(t *testing.T, a, b *ssh.Client) {
 		t.Fatal(err)
 	}
 	check(b, read, "second")
+}
+
+func checkExitSignal(t *testing.T, client *ssh.Client) {
+	for _, tc := range []struct {
+		name, command, signal string
+		status                int
+	}{
+		{"terminated", "kill -TERM $$", "TERM", 143},
+		{"normal", "exit 1", "", 1},
+	} {
+		for _, terminal := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/pty-%t", tc.name, terminal), func(t *testing.T) {
+				session, err := client.NewSession()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer session.Close()
+				if terminal {
+					if err := session.RequestPty("xterm", 24, 80, nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var stderr bytes.Buffer
+				session.Stderr = &stderr
+				output, err := session.Output("printf done; " + tc.command)
+				var exit *ssh.ExitError
+				if !errors.As(err, &exit) || exit.Signal() != tc.signal || exit.ExitStatus() != tc.status || string(output) != "done" || stderr.Len() != 0 {
+					t.Fatalf("stdout %q, stderr %q, termination %v", output, stderr.String(), err)
+				}
+			})
+		}
+	}
 }
 
 func checkRealGuest(t *testing.T, client *ssh.Client) {

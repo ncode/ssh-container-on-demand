@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -289,7 +290,18 @@ func finishSession(session ssh.Channel, wait func() error, inputRelay *sync.Wait
 	status := uint32(0)
 	if err != nil {
 		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() >= 0 {
+		if errors.As(err, &exit) {
+			waitStatus := exit.Sys().(syscall.WaitStatus)
+			if waitStatus.Signaled() {
+				signal := waitStatus.Signal()
+				payload := struct {
+					Signal            string
+					CoreDumped        bool
+					Message, Language string
+				}{Signal: sshSignalName(signal), CoreDumped: waitStatus.CoreDump()}
+				session.SendRequest("exit-signal", false, ssh.Marshal(payload))
+				return
+			}
 			status = uint32(exit.ExitCode())
 		} else {
 			fmt.Fprintln(session.Stderr(), err)
@@ -297,6 +309,19 @@ func finishSession(session ssh.Channel, wait func() error, inputRelay *sync.Wait
 		}
 	}
 	session.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
+}
+
+func sshSignalName(signal syscall.Signal) string {
+	name := strings.TrimPrefix(unix.SignalName(signal), "SIG")
+	switch name {
+	case "ABRT", "ALRM", "FPE", "HUP", "ILL", "INT", "KILL", "PIPE", "QUIT", "SEGV", "TERM", "USR1", "USR2":
+		return name
+	}
+	// RFC 4254 reserves unqualified names for its portable signal set.
+	if name == "" {
+		name = strconv.Itoa(int(signal))
+	}
+	return name + "@signals.invalid"
 }
 
 func runTerminal(ctx context.Context, session ssh.Channel, cmd *exec.Cmd, term *guestTerminal, inputRelay *sync.WaitGroup) error {
