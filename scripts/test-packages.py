@@ -39,7 +39,12 @@ def check(work):
     wrapper = work / "go"
     wrapper.write_text("""#!/bin/sh
 for last do :; done
-if [ "$1" = build ] && [ "$last" = . ]; then
+if [ "$1" = test ] && [ -n "$EXPECTED_KERNEL" ]; then
+    cd / || exit 1
+    test "$SSHVM_TEST_KERNEL" -ef "$EXPECTED_KERNEL" && test "$SSHVM_TEST_BINARY" -ef "$EXPECTED_BINARY"
+    exit $?
+fi
+if [ -n "$GATE" ] && [ "$1" = build ] && [ "$last" = . ]; then
     touch "$GATE/$GOARCH.ready"
     while [ ! -f "$GATE/$GOARCH.go" ]; do sleep 0.05; done
     [ ! -f "$GATE/$GOARCH.fail" ] || exit 31
@@ -80,6 +85,15 @@ exec "$REAL_GO" "$@"
     overlap(work / "interrupted", True)
     gate = work / "retry"
     overlap(gate, False)
+    fixtures = src / "VM fixtures"
+    fixtures.mkdir()
+    kernel, binary = fixtures / "guest kernel", fixtures / "test service"
+    kernel.touch()
+    for relative in (True, False):
+        inputs = [p.relative_to(src) if relative else p for p in (kernel, binary)]
+        subprocess.run(["make", "test-vm", "GOOS=linux", "GOARCH=amd64", "VM_IMAGE=fixture",
+                        "VM_KERNEL=" + str(inputs[0]), "BINARY=" + str(inputs[1])], cwd=src,
+                       env=dict(env, GATE="", EXPECTED_KERNEL=str(kernel), EXPECTED_BINARY=str(binary)), check=True)
     # Use actual amd64 hosts with a missing guest and a substituted arm64 guest.
     env = dict(os.environ, GOOS="linux", GOARCH="amd64", CGO_ENABLED="0")
     overlay = work / "wrong.json"

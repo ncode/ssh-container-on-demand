@@ -36,7 +36,10 @@ test-vm:
 	@test "$(GOOS)" = darwin || test "$(GOOS)" = linux || { echo 'test-vm requires a supported macOS or Linux host' >&2; exit 1; }
 	@test -n "$(VM_KERNEL)" && test -n "$(VM_IMAGE)" || { echo 'set VM_KERNEL to a compatible guest kernel and VM_IMAGE to an Alpine image matching the host architecture' >&2; exit 1; }
 	$(MAKE) build
-	$(HOST_ENV) SSHVM_TEST_BINARY="$(abspath $(BINARY))" SSHVM_TEST_KERNEL="$(abspath $(VM_KERNEL))" SSHVM_TEST_IMAGE="$(VM_IMAGE)" go test -count=1 -v -run '^(TestRealGuestSessions|TestPackagedKernelPreflight)$$' ./internal/microvm
+	@binary="$(BINARY)"; kernel="$(VM_KERNEL)"; \
+	case "$$binary" in /*) ;; *) binary="$$PWD/$$binary";; esac; \
+	case "$$kernel" in /*) ;; *) kernel="$$PWD/$$kernel";; esac; \
+	$(HOST_ENV) SSHVM_TEST_BINARY="$$binary" SSHVM_TEST_KERNEL="$$kernel" SSHVM_TEST_IMAGE="$(VM_IMAGE)" go test -count=1 -v -run '^(TestRealGuestSessions|TestPackagedKernelPreflight)$$' ./internal/microvm
 
 release-check:
 	@test "$(GOOS)/$(GOARCH)" = "$$(go env GOHOSTOS)/$$(go env GOHOSTARCH)" || { echo 'release-check requires a native build'; exit 1; }
