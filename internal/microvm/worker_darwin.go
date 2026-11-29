@@ -53,7 +53,7 @@ func runWorkerVM(ctx context.Context, dir string, kernel, initrd, rootfs *os.Fil
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	cfg, err := workerConfiguration(dir, fmt.Sprintf("/dev/fd/%d", kernel.Fd()), fmt.Sprintf("/dev/fd/%d", initrd.Fd()), rootfs, resources, hostname)
+	cfg, err := workerConfiguration(ctx, dir, fmt.Sprintf("/dev/fd/%d", kernel.Fd()), fmt.Sprintf("/dev/fd/%d", initrd.Fd()), rootfs, resources, hostname)
 	if err != nil {
 		return fmt.Errorf("configure Apple Virtualization VM: %w", err)
 	}
@@ -96,12 +96,12 @@ func runWorkerVM(ctx context.Context, dir string, kernel, initrd, rootfs *os.Fil
 	}
 }
 
-func workerConfiguration(dir, kernel, initrd string, rootfs *os.File, resources Resources, hostname string) (*vz.VirtualMachineConfiguration, error) {
+func workerConfiguration(ctx context.Context, dir, kernel, initrd string, rootfs *os.File, resources Resources, hostname string) (*vz.VirtualMachineConfiguration, error) {
 	size, err := rootFSSize(rootfs)
 	if err != nil {
 		return nil, err
 	}
-	resources, err = resources.resolve(size)
+	resources, err = resources.resolve(size, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +142,7 @@ func workerConfiguration(dir, kernel, initrd string, rootfs *os.File, resources 
 	disks := []vz.StorageDeviceConfiguration{disk}
 	if resources.DiskSizeMiB != 0 {
 		scratch := filepath.Join(dir, "rootfs.ext4")
-		if err := createRootDisk(scratch, int64(resources.DiskSizeMiB)*mib, resources.RootInodes); err != nil {
+		if err := createRootDisk(ctx, scratch, int64(resources.DiskSizeMiB)*mib, resources.RootInodes); err != nil {
 			return nil, err
 		}
 		writable, err := diskDevice(scratch, false)

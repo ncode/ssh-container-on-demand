@@ -22,7 +22,7 @@ import (
 func TestExt4LinkGeometry(t *testing.T) {
 	for _, size := range []uint64{160, 511, 512} {
 		disk := filepath.Join(t.TempDir(), "disk")
-		if err := createRootDisk(disk, int64(size*mib), 1024); err != nil {
+		if err := createRootDisk(t.Context(), disk, int64(size*mib), 1024); err != nil {
 			t.Fatal(err)
 		}
 		f, err := os.Open(disk)

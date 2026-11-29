@@ -84,7 +84,7 @@ func prepareCachedRootFS(ctx context.Context, cache string, img v1.Image, digest
 	if err != nil {
 		return "", err
 	}
-	if hit {
+	if stage == nil {
 		log.Printf("using cached OCI image %s", digest)
 		return disk, nil
 	}

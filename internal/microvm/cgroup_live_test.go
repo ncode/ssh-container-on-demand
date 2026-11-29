@@ -88,6 +88,19 @@ exec "$SSHVM_BACKEND" "$@"`)
 			noLaunch()
 		}
 	}
+	t.Run("aggregate", func(t *testing.T) {
+		limit(1024)
+		for _, disk := range []uint64{0, 512} {
+			if _, err := launchService(t, ctx, binary, kernel, image, home, disk, 768, 2); err == nil ||
+				!strings.Contains(err.Error(), "--max-connections 2") || !strings.Contains(err.Error(), "1024 MiB (cgroup v2 memory.max)") {
+				t.Errorf("disk %d accepted aggregate overcommit or gave the wrong diagnostic: %v", disk, err)
+			}
+			if _, err := launchService(t, ctx, binary, kernel, image, home, disk, 512, 2); err != nil {
+				t.Errorf("disk %d rejected an exact fit: %v", disk, err)
+			}
+			noLaunch()
+		}
+	})
 	t.Run("after-preparation", func(t *testing.T) {
 		testPreparedMemoryAdmission(t, ctx, binary, kernel, image, home, group, marker)
 	})

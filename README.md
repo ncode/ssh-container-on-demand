@@ -88,11 +88,11 @@ Set these optional values under `microvm:` in your config file:
 | `memory_mib` | `512` | RAM in MiB, assigned at boot. Use `0` for automatic sizing. RAM roots reserve space for page-rounded file contents, inode and directory metadata, guest startup and writable space. The tmpfs block limit uses half the assigned RAM. ARM64 Images with unspecified page size use a conservative 64 KiB estimate. |
 | `disk_size_mib` | `1024` | Capacity in MiB of the private sparse ext4 disk. Use `0` for a RAM-backed writable root instead. |
 
-On Linux, startup and worker launch compare each VM allocation with physical RAM and the tightest visible cgroup v1 or v2 hard memory limit, rounded down to MiB. A capacity error reports the requested allocation, ceiling and limiting source. Namespace boundaries can hide outer limits. Concurrent guests, backend overhead and other processes also consume memory, so admission does not reserve runtime headroom.
+On Linux, startup compares the total configured guest memory (`memory_mib` times `--max-connections`) with physical RAM and the tightest visible cgroup v1 or v2 hard memory limit, rounded down to MiB. Workers check their own allocation against the current ceiling again before launch. Capacity errors identify the requested allocation, ceiling and limiting source. Namespace boundaries can hide outer limits. Budget extra memory for the backend and other processes.
 
 The default login starts in `/home/shell`. If you set `username`, use that name in your SSH command. Each guest's hostname is picked from the [bundled Brazilian mythology list](internal/microvm/brazilian_mythology_names.txt), normalized for Linux and given a suffix to distinguish concurrent VMs, for example `pirarucu-2750431623`. This is the hostname you see inside the guest, not a new address to connect to.
 
-Cold OCI preparation allows up to 200,000 index entries and 256 MiB of accounted metadata, including temporary layer overlap. Relative symlinks that traverse above the guest root produce an image preparation error. Writable cache preparation reclaims interrupted versioned exports, including exports of other digests. Older `.export-*` directories have no ownership lease. To reclaim one, stop all service processes that use that cache, verify the individual directory, its owner and its contents, and remove only that confirmed staging directory. The first start with this exporter rebuilds older cached archives by image digest.
+Cold OCI preparation allows up to 200,000 index entries and 256 MiB of accounted metadata, including temporary layer overlap. Relative symlinks that traverse above the guest root produce an image preparation error. In a shared cache, simultaneous starts for the same digest share one export. Different digests can export concurrently. Writable cache preparation reclaims interrupted versioned exports, including exports of other digests. Older `.export-*` directories have no ownership lease. To reclaim one, stop all service processes that use that cache, verify the individual directory, its owner and its contents, and remove only that confirmed staging directory. The first start with this exporter rebuilds older cached archives by image digest.
 
 A disk must be at least the flattened archive size plus 128 MiB and no larger than 64 GiB. The service also checks that ext4 can supply the file slots and blocks the image needs. Increase `disk_size_mib` if startup reports insufficient capacity. Automatic memory sizing happens only before boot. With a RAM-backed root, it increases the allocation for larger images.
 
@@ -128,7 +128,7 @@ The daemon launches a worker from its installed executable for each connection. 
 
 ## Development with OpenSpec
 
-The [current specifications](openspec/specs/) describe shipped behavior. Each [proposed change](openspec/changes/) includes its rationale, design, acceptance scenarios, and implementation checklist. From the repository root, run `openspec list` to see pending work, `openspec show <change-name>` to read a proposal, and `openspec validate --all --strict` to check the specifications.
+The [current specifications](openspec/specs/) describe shipped behavior. Active changes include a rationale, design, acceptance scenarios, and implementation checklist. The [archive](openspec/changes/archive/) preserves completed changes. From the repository root, run `openspec list` to see pending work, `openspec show <change-name>` to read a proposal, and `openspec validate --all --strict` to check the specifications.
 
 Concurrent release builds can share a checkout when each invocation selects its own output, for example `make build GOOS=linux GOARCH=amd64 BINARY=service-amd64` and `make build GOOS=linux GOARCH=arm64 BINARY=service-arm64`. Each invocation embeds a private guest input. Run `make test-packages` with Python 3 to verify the actual bytes of overlapping Linux packages. The standalone `make guest-bootstrap` target still writes the guest program to `internal/microvm/assets/guest-bootstrap`.
 
@@ -139,3 +139,7 @@ make test-vm VM_KERNEL=/path/to/kernel VM_IMAGE=docker.io/library/alpine:3.22
 ```
 
 The ordinary `go test ./...` and `go test -race ./...` suites use a worker substitute.
+
+### Release verification
+
+Before publishing a release, run `make release-check` for the candidate revision on both an Apple silicon Mac and a Linux KVM host. Set `VM_KERNEL` to a compatible local kernel, `VM_KERNEL_SHA256` to its expected checksum recorded with the fixture, and `VM_IMAGE` to a matching Alpine image reference pinned by digest. The target checks the fixtures, builds the release executable for the native host, and runs the packaged service acceptance suite in both storage modes. Require both runs to pass before publishing.

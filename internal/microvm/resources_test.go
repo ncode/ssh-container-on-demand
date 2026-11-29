@@ -41,7 +41,7 @@ func TestPlanExt4WithManyFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	disk := filepath.Join(t.TempDir(), "disk.ext4")
-	if err := createRootDisk(disk, 160*mib, plan.inodes); err != nil {
+	if err := createRootDisk(t.Context(), disk, 160*mib, plan.inodes); err != nil {
 		t.Fatal(err)
 	}
 	image, err := os.Open(disk)
@@ -79,7 +79,7 @@ func TestResolveResources(t *testing.T) {
 		{"oversize CPUs", Resources{CPUs: math.MaxUint64}, 1 << 20, 0, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			got, err := test.resources.resolve(test.rootfs)
+			got, err := test.resources.resolve(test.rootfs, 1)
 			if test.wantError {
 				if err == nil {
 					t.Fatalf("accepted %+v", test.resources)
@@ -90,6 +90,28 @@ func TestResolveResources(t *testing.T) {
 				t.Fatalf("resolved = %+v, error = %v; want memory %d", got, err, test.memory)
 			}
 		})
+	}
+}
+
+func TestGuestMemoryAdmission(t *testing.T) {
+	for _, test := range []struct {
+		memory, ceiling uint64
+		connections     int
+		want            string
+	}{
+		{768, 1024, 1, ""},
+		{512, 1024, 2, ""},
+		{768, 1024, 2, "--max-connections 2"},
+		{768, 512, 2, "microvm.memory_mib requires 768 MiB"},
+		{512, math.MaxUint64, math.MaxInt, "--max-connections"},
+	} {
+		err := validateGuestMemory(test.memory, test.ceiling, test.connections, "cgroup v2 memory.max")
+		if test.want == "" && err == nil {
+			continue
+		}
+		if test.want == "" || err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%d guest(s) of %d MiB under %d MiB: got %v, want %q", test.connections, test.memory, test.ceiling, err, test.want)
+		}
 	}
 }
 
@@ -130,27 +152,27 @@ func TestRAMPlanAccountsForPagesAndAliases(t *testing.T) {
 
 func TestRAMAdmission(t *testing.T) {
 	plan := ramRootPlan{names: 65536, data: 256 * mib}
-	auto, err := plan.resolve(Resources{CPUs: 1}, 65*mib)
+	auto, err := plan.resolve(Resources{CPUs: 1}, 65*mib, 1)
 	if err != nil || auto.MemoryMiB <= 512 || auto.RootInodes < 65536+1024 {
 		t.Fatalf("automatic: %+v, %v", auto, err)
 	}
-	more, err := plan.resolve(Resources{CPUs: 1, MemoryMiB: auto.MemoryMiB + 100}, 65*mib)
+	more, err := plan.resolve(Resources{CPUs: 1, MemoryMiB: auto.MemoryMiB + 100}, 65*mib, 1)
 	if err != nil || more.MemoryMiB != auto.MemoryMiB+100 || more.RootInodes <= auto.RootInodes {
 		t.Fatalf("explicit: %+v, %v", more, err)
 	}
 	for _, p := range []ramRootPlan{{data: math.MaxUint64}, {names: math.MaxUint64}, {metadata: math.MaxUint64}} {
-		if _, err := p.resolve(Resources{CPUs: 1}, 1); err == nil {
+		if _, err := p.resolve(Resources{CPUs: 1}, 1, 1); err == nil {
 			t.Fatal("accepted overflow")
 		}
 	}
-	if _, err := plan.resolve(Resources{CPUs: 1}, math.MaxUint64); err == nil {
+	if _, err := plan.resolve(Resources{CPUs: 1}, math.MaxUint64, 1); err == nil {
 		t.Fatal("accepted excessive archive size")
 	}
 }
 
 func TestRAMMountRoundsUpEnoughDataPages(t *testing.T) {
 	p := ramRootPlan{data: 320*mib + 4096}
-	r, err := p.resolve(Resources{CPUs: 1}, mib)
+	r, err := p.resolve(Resources{CPUs: 1}, mib, 1)
 	if err != nil || r.MemoryMiB/2*mib < p.data+32*mib {
 		t.Fatalf("tmpfs smaller than data reserve: %+v, %v", r, err)
 	}

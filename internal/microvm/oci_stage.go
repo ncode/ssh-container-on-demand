@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -54,52 +55,91 @@ func readOnlyCache(err error) bool {
 }
 
 // The cache directory serializes registration and removal. Each staging inode
-// is its own lease, held independently throughout the export.
+// is its own lease, held independently throughout the export. Wait outside the
+// directory lock so other digests and the active exporter can make progress.
 func registerExport(ctx context.Context, dir *os.File, canonical string, hit bool) (*exportStage, error) {
+	for {
+		stage, active, err := tryRegisterExport(ctx, dir, canonical, hit)
+		if active == nil {
+			return stage, err
+		}
+		err = lockCache(ctx, active)
+		active.Close()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := dir.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func tryRegisterExport(ctx context.Context, dir *os.File, canonical string, hit bool) (*exportStage, *os.File, error) {
 	fd := int(dir.Fd())
 	if hit {
 		if err := unix.Faccessat(fd, ".", unix.W_OK, 0); err != nil {
 			if readOnlyCache(err) {
-				return nil, nil
+				return nil, nil, nil
 			}
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if err := lockCache(ctx, dir); err != nil {
 		if hit && readOnlyCache(err) {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	defer flock(dir, unix.LOCK_UN)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	entries, err := dir.ReadDir(-1)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	var active *os.File
 	for _, entry := range entries {
 		m := stageNamePattern.FindStringSubmatch(entry.Name())
 		if m == nil || !entry.Type().IsRegular() {
 			continue
 		}
-		if err := reclaimExport(dir, entry.Name(), m[1], m[4]); err != nil {
+		lease, err := reclaimExport(dir, entry.Name(), m[1], m[4], !hit && active == nil && m[1] == canonical)
+		if err != nil {
 			if hit && readOnlyCache(err) {
 				continue
 			}
-			return nil, err
+			if active != nil {
+				active.Close()
+			}
+			return nil, nil, err
+		}
+		if lease != nil {
+			active = lease
 		}
 	}
-	if hit {
-		return nil, nil
+	if !hit {
+		// Another exporter can publish between the original lookup and this scan.
+		hit, err = cachedArchive(filepath.Join(dir.Name(), canonical))
+	}
+	if err != nil || hit {
+		if active != nil {
+			active.Close()
+		}
+		return nil, nil, err
+	}
+	if active != nil {
+		return nil, active, nil
 	}
 	name := stagePrefix + canonical + "." + rand.Text()
 	filefd, err := unix.Openat(fd, name, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, 0600)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	file := os.NewFile(uintptr(filefd), name)
 	if err := flock(file, unix.LOCK_EX); err != nil {
 		file.Close()
-		return nil, errors.Join(err, unix.Unlinkat(fd, name, 0))
+		return nil, nil, errors.Join(err, unix.Unlinkat(fd, name, 0))
 	}
 	var st unix.Stat_t
 	err = unix.Fstat(filefd, &st)
@@ -109,37 +149,38 @@ func registerExport(ctx context.Context, dir *os.File, canonical string, hit boo
 	}
 	if err != nil {
 		file.Close()
-		return nil, errors.Join(err, unix.Unlinkat(fd, name, 0))
+		return nil, nil, errors.Join(err, unix.Unlinkat(fd, name, 0))
 	}
-	return &exportStage{dir: dir, file: file, name: registered, canonical: canonical}, nil
+	return &exportStage{dir: dir, file: file, name: registered, canonical: canonical}, nil, nil
 }
 
-func reclaimExport(dir *os.File, name, canonical, inode string) error {
+func reclaimExport(dir *os.File, name, canonical, inode string, wait bool) (*os.File, error) {
 	fd := int(dir.Fd())
 	var st unix.Stat_t
 	if err := unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return err
+		return nil, err
 	}
 	if !stageFile(&st) {
-		return nil
+		return nil, nil
 	}
 	n, err := unix.Openat(fd, name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	file := os.NewFile(uintptr(n), name)
-	defer file.Close()
 	stage := exportStage{dir: dir, file: file, name: name, canonical: canonical}
-	return stage.reclaim(st, inode)
+	err = stage.reclaim(st, inode)
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		if wait && inode != "" {
+			return file, nil
+		}
+		err = nil
+	}
+	file.Close()
+	return nil, err
 }
 
 func (s *exportStage) reclaim(scanned unix.Stat_t, inode string) error {
-	if err := flock(s.file, unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		if errors.Is(err, unix.EWOULDBLOCK) {
-			return nil
-		}
-		return err
-	}
 	var lease unix.Stat_t
 	if err := unix.Fstat(int(s.file.Fd()), &lease); err != nil {
 		return err
@@ -154,6 +195,9 @@ func (s *exportStage) reclaim(scanned unix.Stat_t, inode string) error {
 		}
 	} else if inode != strconv.FormatUint(uint64(lease.Ino), 10) {
 		return nil
+	}
+	if err := flock(s.file, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return err
 	}
 	return s.unlink()
 }

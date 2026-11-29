@@ -80,7 +80,7 @@ func planRAMRoot(ctx context.Context, archive *os.File, page uint64) (ramRootPla
 	return plan, nil
 }
 
-func (p ramRootPlan) resolve(r Resources, archiveSize uint64) (Resources, error) {
+func (p ramRootPlan) resolve(r Resources, archiveSize uint64, maxConnections int) (Resources, error) {
 	// Leave room for account files and ordinary writes, and for kernel/guest startup.
 	if archiveSize > maxRootFSBytes || p.aliases > p.names || p.data > math.MaxInt64/4 || p.names > maxRootFSBytes/512 || p.metadata > maxRootFSBytes {
 		return r, errors.New("RAM root exceeds capacity limits")
@@ -96,7 +96,7 @@ func (p ramRootPlan) resolve(r Resources, archiveSize uint64) (Resources, error)
 	if r.MemoryMiB < minimum {
 		return r, fmt.Errorf("microvm.memory_mib %d needs at least %d MiB for %d tmpfs data bytes and %d inode slots", r.MemoryMiB, minimum, data, quota)
 	}
-	r, err := r.resolve(archiveSize)
+	r, err := r.resolve(archiveSize, maxConnections)
 	if err != nil {
 		return r, fmt.Errorf("RAM root requires %d MiB for data and inode capacity: %w", minimum, err)
 	}

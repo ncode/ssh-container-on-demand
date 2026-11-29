@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 )
 
 const mib = 1 << 20
@@ -27,7 +28,7 @@ func rootFSSize(f *os.File) (uint64, error) {
 	return uint64(info.Size()), nil
 }
 
-func (r Resources) resolve(rootfsBytes uint64) (Resources, error) {
+func (r Resources) resolve(rootfsBytes uint64, maxConnections int) (Resources, error) {
 	minCPU, maxCPU, platformMinMemory, maxMemory, source, err := hostResourceLimits()
 	if err != nil {
 		return Resources{}, err
@@ -47,11 +48,24 @@ func (r Resources) resolve(rootfsBytes uint64) (Resources, error) {
 	if r.MemoryMiB == 0 {
 		r.MemoryMiB = minMemory
 	}
-	if r.MemoryMiB > maxMemory {
-		return Resources{}, fmt.Errorf("microvm.memory_mib requires %d MiB, effective maximum %d MiB (%s)", r.MemoryMiB, maxMemory, source)
+	if runtime.GOOS != "linux" {
+		maxConnections = 1 // Virtualization.framework reports the limit of one VM.
+	}
+	if err := validateGuestMemory(r.MemoryMiB, maxMemory, maxConnections, source); err != nil {
+		return Resources{}, err
 	}
 	if r.MemoryMiB < minMemory {
 		return Resources{}, fmt.Errorf("microvm.memory_mib must be 0 or between %d and %d with this image and disk setting", minMemory, maxMemory)
 	}
 	return r, nil
+}
+
+func validateGuestMemory(memory, ceiling uint64, maxConnections int, source string) error {
+	if memory > ceiling {
+		return fmt.Errorf("microvm.memory_mib requires %d MiB, effective maximum %d MiB (%s)", memory, ceiling, source)
+	}
+	if fit := ceiling / memory; uint64(maxConnections) > fit {
+		return fmt.Errorf("--max-connections %d at %d MiB per guest exceeds the effective maximum %d MiB (%s); use at most %d connections", maxConnections, memory, ceiling, source, fit)
+	}
+	return nil
 }

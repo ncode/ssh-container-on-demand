@@ -43,7 +43,7 @@ func TestExt4ProbeLifetime(t *testing.T) {
 				t.Fatalf("probe capacity: %d blocks, %d inodes, %v", b, i, err)
 			}
 			path := filepath.Join(t.TempDir(), "private.ext4")
-			if err := createRootDisk(path, size, 1024); err != nil {
+			if err := createRootDisk(t.Context(), path, size, 1024); err != nil {
 				t.Fatal(err)
 			}
 			disk, err := os.Open(path)
@@ -131,6 +131,27 @@ func TestCancelActiveStorage(t *testing.T) {
 	r := &cancelArchiveRead{bytes.NewReader(archive.Bytes()), stop}
 	if _, err := readFinalArchive(reading, r); !errors.Is(err, context.Canceled) {
 		t.Fatal("cancellation during archive scan", err)
+	}
+}
+
+func TestCancelPrivateDiskFormatting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "private.ext4")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	writing := cancelOnProgress{ctx, func() {
+		info, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Sys().(*syscall.Stat_t).Blocks > 0 {
+			cancel()
+		}
+	}}
+	if err := createRootDisk(writing, path, 512*mib, 32768); !errors.Is(err, context.Canceled) {
+		t.Fatalf("private disk formatting after cancellation: %v", err)
 	}
 }
 

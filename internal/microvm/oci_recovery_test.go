@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -301,63 +302,118 @@ func TestExportRecoveryBoundaries(t *testing.T) {
 }
 
 func TestRecoveryWhileExporting(t *testing.T) {
-	for _, which := range []string{"live", "different"} {
-		t.Run(which, func(t *testing.T) {
-			cache := t.TempDir()
-			dead, _ := blockedExport(t, cache, "abandoned/midwrite")
-			live, resume := blockedExport(t, cache, "live/midwrite")
-			if err := dead.Process.Kill(); err != nil {
-				t.Fatal(err)
-			}
-			dead.Wait()
-			img, id := recoveryImage(t, which)
-			disk, err := prepareCachedRootFS(t.Context(), cache, img, id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			stages := stageSizes(t, cache)
-			if len(stages) != 1 {
-				t.Fatal("expected only the active export", stages)
-			}
-			held, err := os.Open(disk)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer held.Close()
-			before, err := held.Stat()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := resume.Write([]byte{1}); err != nil {
-				t.Fatal(err)
-			}
-			if err := live.Wait(); err != nil {
-				t.Fatal(err)
-			}
-			after, err := os.Stat(disk)
-			if err != nil || !os.SameFile(before, after) {
-				t.Fatal("published inode changed", err)
-			}
-			var want bytes.Buffer
-			if err := exportRootFS(t.Context(), img, &want); err != nil {
-				t.Fatal(err)
-			}
-			got, err := io.ReadAll(held)
-			if err != nil || !bytes.Equal(got, want.Bytes()) || len(stageSizes(t, cache)) != 0 {
-				t.Fatal("concurrent winner or stage cleanup", err)
-			}
-			liveImg, liveID := recoveryImage(t, "live")
-			want.Reset()
-			if err := exportRootFS(t.Context(), liveImg, &want); err != nil {
-				t.Fatal(err)
-			}
-			got, err = os.ReadFile(filepath.Join(cache, "rootfs-v3-"+liveID.Algorithm+"-"+liveID.Hex+".tar"))
-			if err != nil || !bytes.Equal(got, want.Bytes()) {
-				t.Fatal("live export did not finish its original archive", err)
-			}
-
-		})
+	cache := t.TempDir()
+	dead, _ := blockedExport(t, cache, "abandoned/midwrite")
+	live, resume := blockedExport(t, cache, "live/midwrite")
+	if err := dead.Process.Kill(); err != nil {
+		t.Fatal(err)
 	}
+	dead.Wait()
+	img, id := recoveryImage(t, "different")
+	disk, err := prepareCachedRootFS(t.Context(), cache, img, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stages := stageSizes(t, cache)
+	if len(stages) != 1 {
+		t.Fatal("expected only the active export", stages)
+	}
+	held, err := os.Open(disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	before, err := held.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resume.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(disk)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatal("published inode changed", err)
+	}
+	var want bytes.Buffer
+	if err := exportRootFS(t.Context(), img, &want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(held)
+	if err != nil || !bytes.Equal(got, want.Bytes()) || len(stageSizes(t, cache)) != 0 {
+		t.Fatal("concurrent winner or stage cleanup", err)
+	}
+	liveImg, liveID := recoveryImage(t, "live")
+	want.Reset()
+	if err := exportRootFS(t.Context(), liveImg, &want); err != nil {
+		t.Fatal(err)
+	}
+	got, err = os.ReadFile(filepath.Join(cache, "rootfs-v3-"+liveID.Algorithm+"-"+liveID.Hex+".tar"))
+	if err != nil || !bytes.Equal(got, want.Bytes()) {
+		t.Fatal("live export did not finish its original archive", err)
+	}
+}
+
+func TestSameDigestWaitsForActiveExport(t *testing.T) {
+	cache := t.TempDir()
+	live, resume := blockedExport(t, cache, "live/midwrite")
+	img, digest := recoveryImage(t, "live")
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	if _, err := prepareCachedRootFS(ctx, cache, img, digest); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("preparing while another same-digest export is active: %v", err)
+	}
+
+	waitCtx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	waiting := make(chan struct{})
+	type result struct {
+		path string
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		ctx := exportWaitContext{waitCtx, sync.OnceFunc(func() { close(waiting) })}
+		disk, err := prepareCachedRootFS(ctx, cache, nil, digest)
+		done <- result{disk, err}
+	}()
+	select {
+	case <-waiting:
+	case res := <-done:
+		t.Fatalf("waiter returned before publication: %v", res.err)
+	case <-waitCtx.Done():
+		t.Fatal("waiter did not reach the active export")
+	}
+	if _, err := resume.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	res := <-done
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	got, err := os.ReadFile(res.path)
+	var want bytes.Buffer
+	if exportErr := exportRootFS(t.Context(), img, &want); exportErr != nil {
+		t.Fatal(exportErr)
+	}
+	if err != nil || !bytes.Equal(got, want.Bytes()) || len(stageSizes(t, cache)) != 0 {
+		t.Fatal("waiter did not reuse the completed archive", err)
+	}
+}
+
+type exportWaitContext struct {
+	context.Context
+	waiting func()
+}
+
+func (c exportWaitContext) Done() <-chan struct{} {
+	c.waiting()
+	return c.Context.Done()
 }
 
 func TestStageRecoveryPreservesUnownedEntries(t *testing.T) {

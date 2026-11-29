@@ -70,7 +70,7 @@ func runWorkerVM(ctx context.Context, dir string, kernel, initrd, rootfs *os.Fil
 	if err != nil {
 		return err
 	}
-	resources, err = resources.resolve(size)
+	resources, err = resources.resolve(size, 1)
 	if err != nil {
 		return err
 	}
@@ -83,7 +83,7 @@ func runWorkerVM(ctx context.Context, dir string, kernel, initrd, rootfs *os.Fil
 	cmdline += tmpfs
 	if resources.DiskSizeMiB != 0 {
 		privateDisk := filepath.Join(dir, "rootfs.ext4")
-		if err := createRootDisk(privateDisk, int64(resources.DiskSizeMiB)*mib, resources.RootInodes); err != nil {
+		if err := createRootDisk(ctx, privateDisk, int64(resources.DiskSizeMiB)*mib, resources.RootInodes); err != nil {
 			return err
 		}
 		disks = append(disks, "path="+privateDisk+",image_type=raw")
@@ -106,7 +106,7 @@ func runWorkerVM(ctx context.Context, dir string, kernel, initrd, rootfs *os.Fil
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	// Disk formatting may outlast a change to the worker's cgroup limit.
-	if _, err := resources.resolve(size); err != nil {
+	if _, err := resources.resolve(size, 1); err != nil {
 		return err
 	}
 	if err := cmd.Run(); err != nil {

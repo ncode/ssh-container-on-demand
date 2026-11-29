@@ -4,7 +4,7 @@ GOARCH ?= $(shell go env GOARCH)
 
 GUEST_BINARY ?= internal/microvm/assets/guest-bootstrap
 
-.PHONY: build guest-bootstrap test-vm test-packages
+.PHONY: build guest-bootstrap test-vm test-packages release-check
 ifeq ($(GOOS),darwin)
 HOST_ENV = CGO_ENABLED=1 SDKROOT="$$(xcrun --sdk macosx --show-sdk-path)"
 else
@@ -36,4 +36,10 @@ test-vm:
 	@test "$(GOOS)" = darwin || test "$(GOOS)" = linux || { echo 'test-vm requires a supported macOS or Linux host' >&2; exit 1; }
 	@test -n "$(VM_KERNEL)" && test -n "$(VM_IMAGE)" || { echo 'set VM_KERNEL to a compatible guest kernel and VM_IMAGE to an Alpine image matching the host architecture' >&2; exit 1; }
 	$(MAKE) build
-	SSHVM_TEST_BINARY="$(abspath $(BINARY))" SSHVM_TEST_KERNEL="$(abspath $(VM_KERNEL))" SSHVM_TEST_IMAGE="$(VM_IMAGE)" go test -count=1 -v -run '^(TestRealGuestSessions|TestPackagedKernelPreflight)$$' ./internal/microvm
+	$(HOST_ENV) SSHVM_TEST_BINARY="$(abspath $(BINARY))" SSHVM_TEST_KERNEL="$(abspath $(VM_KERNEL))" SSHVM_TEST_IMAGE="$(VM_IMAGE)" go test -count=1 -v -run '^(TestRealGuestSessions|TestPackagedKernelPreflight)$$' ./internal/microvm
+
+release-check:
+	@test "$(GOOS)/$(GOARCH)" = "$$(go env GOHOSTOS)/$$(go env GOHOSTARCH)" || { echo 'release-check requires a native build'; exit 1; }
+	@printf '%s\n' "$(VM_IMAGE)" | LC_ALL=C grep -Eq '^[^[:space:]@]+@sha256:[0-9a-f]{64}$$' || { echo 'set VM_IMAGE to an image pinned by SHA-256 digest'; exit 1; }
+	@test -f "$(VM_KERNEL)" && checksum=$$(shasum -a 256 < "$(VM_KERNEL)") && test "$${checksum%% *}" = "$(VM_KERNEL_SHA256)" || { echo 'set VM_KERNEL and its matching VM_KERNEL_SHA256'; exit 1; }
+	$(MAKE) test-vm

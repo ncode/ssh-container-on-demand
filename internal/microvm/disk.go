@@ -136,13 +136,16 @@ func rootDiskCapacity(disk *os.File) (blocks uint64, inodes uint32, err error) {
 	return free - min(free, reserved), binary.LittleEndian.Uint32(sb[0x10:]), nil
 }
 
-func createRootDisk(path string, size int64, inodes uint32) (err error) {
+func createRootDisk(ctx context.Context, path string, size int64, inodes uint32) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	image, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, image.Close()) }()
-	return formatRootDisk(context.Background(), image, size, inodes)
+	return formatRootDisk(ctx, image, size, inodes)
 }
 
 func formatRootDisk(ctx context.Context, image *os.File, size int64, inodes uint32) error {

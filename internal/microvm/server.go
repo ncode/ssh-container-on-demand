@@ -77,12 +77,12 @@ func NewServer(ctx context.Context, image, kernel, initrd *os.File, resources Re
 		if err != nil {
 			return nil, err
 		}
-		resources, err = plan.resolve(resources, size)
+		resources, err = plan.resolve(resources, size, maxConnections)
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		resources, err = resources.resolve(size)
+		resources, err = resources.resolve(size, maxConnections)
 		if err != nil {
 			return nil, err
 		}
