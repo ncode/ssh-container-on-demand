@@ -95,7 +95,7 @@ func TestExportProcess(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := s.publish(); err != nil {
+	if err := s.publish(t.Context(), (*os.File).Sync); err != nil {
 		t.Fatal(err)
 	}
 	if point == "published" {
@@ -554,5 +554,76 @@ func TestRecoverOpenedStageMatchesScan(t *testing.T) {
 	}
 	if _, err := os.Stat(replacement.Name()); err != nil {
 		t.Fatal("replacement did not survive", err)
+	}
+}
+
+func TestExportPublicationSync(t *testing.T) {
+	for _, outcome := range []string{"success", "file error", "directory error", "cancel after file sync"} {
+		t.Run(outcome, func(t *testing.T) {
+			dir, err := os.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dir.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			s, err := registerExport(ctx, dir, "image.tar", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := s.release(t.Context()); err != nil {
+					t.Error(err)
+				}
+			}()
+			if err := s.write(ctx, empty.Image); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir.Name(), s.canonical)
+			var calls int
+			syncFile := func(f *os.File) error {
+				calls++
+				_, err := os.Stat(path)
+				switch calls {
+				case 1:
+					if f != s.file || !os.IsNotExist(err) {
+						t.Fatal("archive must sync before publication", err)
+					}
+					if outcome == "file error" {
+						return unix.EIO
+					}
+					if outcome == "cancel after file sync" {
+						cancel()
+					}
+				case 2:
+					if f != dir || err != nil {
+						t.Fatal("directory must sync after publication", err)
+					}
+					if outcome == "directory error" {
+						return unix.EIO
+					}
+				default:
+					t.Fatal("unexpected sync")
+				}
+				return f.Sync()
+			}
+			err = s.publish(ctx, syncFile)
+			wantCalls, wantErr := 2, error(nil)
+			switch outcome {
+			case "file error":
+				wantCalls, wantErr = 1, unix.EIO
+			case "directory error":
+				wantErr = unix.EIO
+			case "cancel after file sync":
+				wantCalls, wantErr = 1, context.Canceled
+			}
+			if calls != wantCalls || !errors.Is(err, wantErr) {
+				t.Fatalf("sync calls %d, error %v; want %d, %v", calls, err, wantCalls, wantErr)
+			}
+			_, err = os.Stat(path)
+			if wantCalls == 1 && !os.IsNotExist(err) {
+				t.Fatal("canonical archive published too early", err)
+			}
+		})
 	}
 }

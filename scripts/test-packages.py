@@ -119,9 +119,11 @@ exec "$REAL_GO" "$@"
             for arch, proc in builds.items():
                 rc = proc.wait(timeout=120)
                 if fail and arch == "amd64":
-                    assert rc != 0, "interrupted host compiler unexpectedly succeeded"
+                    if rc == 0:
+                        raise AssertionError("interrupted host compiler unexpectedly succeeded")
                 else:
-                    assert rc == 0, "host compilation failed"
+                    if rc != 0:
+                        raise AssertionError("host compilation failed")
                     verify(gate / arch, work / ("guest-" + arch), machines[arch])
 
     overlap(work / "interrupted", True)

@@ -109,7 +109,7 @@ func prepareCachedRootFS(ctx context.Context, cache string, img v1.Image, digest
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := stage.publish(); err != nil {
+	if err := stage.publish(ctx, (*os.File).Sync); err != nil {
 		return "", err
 	}
 	return disk, nil

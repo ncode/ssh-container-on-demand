@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -263,7 +264,13 @@ func (s *exportStage) write(ctx context.Context, img v1.Image) error {
 	return s.file.Chmod(0400)
 }
 
-func (s *exportStage) publish() error {
+func (s *exportStage) publish(ctx context.Context, syncFile func(*os.File) error) error {
+	if err := syncFile(s.file); err != nil {
+		return fmt.Errorf("sync completed OCI archive: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	fd := int(s.dir.Fd())
 	var held, current unix.Stat_t
 	if err := unix.Fstat(int(s.file.Fd()), &held); err != nil {
@@ -286,6 +293,9 @@ func (s *exportStage) publish() error {
 		if !ok {
 			return errors.New("published OCI archive disappeared")
 		}
+	}
+	if err := syncFile(s.dir); err != nil {
+		return fmt.Errorf("sync OCI cache directory: %w", err)
 	}
 	return nil
 }
