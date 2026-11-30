@@ -1,4 +1,5 @@
 """Run the cross-architecture release check from the repository root."""
+import hashlib
 import json
 import os
 import shutil
@@ -20,7 +21,46 @@ def verify(package, guest, machine):
         raise ValueError("expected guest payload missing from package")
 
 
+def check_release_kernel(work):
+    src = work / "snapshot fixtures"
+    src.mkdir()
+    kernel = src / "guest kernel"
+    seen = src / "tested kernel"
+    scratch = src / "private snapshots"
+    scratch.mkdir()
+    # Stand in for the build/test consumer and rotate the original path on entry.
+    recipe = """
+test-vm:
+	@mv replacement 'guest kernel'
+	@printf '%s' "$(VM_KERNEL)" > 'tested kernel'
+	@test "$$(cat < "$(VM_KERNEL)")" = approved
+	@test "$$FAIL_SUITE" != yes
+"""
+    (src / "Makefile").write_text(Path("Makefile").read_text() + recipe)
+    digest = hashlib.sha256(b"approved").hexdigest()
+    for checksum, fail_suite in [(digest, False), (digest, True), ("0" * 64, False)]:
+        kernel.write_bytes(b"approved")
+        (src / "replacement").write_bytes(b"replacement")
+        seen.unlink(missing_ok=True)
+        result = subprocess.run(["make", "release-check", "VM_KERNEL=guest kernel",
+                                 "VM_KERNEL_SHA256=" + checksum, "VM_IMAGE=fixture@sha256:" + "0" * 64],
+                                cwd=src, env=dict(os.environ, TMPDIR=str(scratch),
+                                                  FAIL_SUITE="yes" if fail_suite else "no"),
+                                capture_output=True, text=True)
+        if (result.returncode == 0) != (checksum == digest and not fail_suite):
+            raise AssertionError("incorrect snapshot verification result: " + result.stderr)
+        if checksum == digest:
+            private = Path(seen.read_text())
+            if (src / private).exists() or kernel.read_bytes() != b"replacement":
+                raise AssertionError("release did not clean up its independent snapshot")
+        elif seen.exists():
+            raise AssertionError("mismatched kernel reached test-vm")
+        if list(scratch.glob("sshvm-release.*")):
+            raise AssertionError("release left temporary fixture data")
+
+
 def check(work):
+    check_release_kernel(work)
     src = work / "src"
     src.mkdir()
     files = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "-z",

@@ -44,5 +44,10 @@ test-vm:
 release-check:
 	@test "$(GOOS)/$(GOARCH)" = "$$(go env GOHOSTOS)/$$(go env GOHOSTARCH)" || { echo 'release-check requires a native build'; exit 1; }
 	@printf '%s\n' "$(VM_IMAGE)" | LC_ALL=C grep -Eq '^[^[:space:]@]+@sha256:[0-9a-f]{64}$$' || { echo 'set VM_IMAGE to an image pinned by SHA-256 digest'; exit 1; }
-	@test -f "$(VM_KERNEL)" && checksum=$$(shasum -a 256 < "$(VM_KERNEL)") && test "$${checksum%% *}" = "$(VM_KERNEL_SHA256)" || { echo 'set VM_KERNEL and its matching VM_KERNEL_SHA256'; exit 1; }
-	$(MAKE) test-vm
+	@set -eu; stage=$$(mktemp -d "$${TMPDIR:-/tmp}/sshvm-release.XXXXXXXX"); \
+	trap 'rm -rf "$$stage"' 0; trap 'exit 1' HUP INT TERM; \
+	test -f "$(VM_KERNEL)" && cat < "$(VM_KERNEL)" > "$$stage/kernel" && \
+	checksum=$$(shasum -a 256 < "$$stage/kernel") && test "$${checksum%% *}" = "$(VM_KERNEL_SHA256)" || \
+	{ echo 'set VM_KERNEL and its matching VM_KERNEL_SHA256' >&2; exit 1; }; \
+	chmod 0400 "$$stage/kernel"; \
+	$(MAKE) test-vm VM_KERNEL="$$stage/kernel"
