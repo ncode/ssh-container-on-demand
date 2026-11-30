@@ -12,6 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestServeConfigDiagnostics(t *testing.T) {
@@ -95,7 +98,7 @@ func TestServeCLIHelper(t *testing.T) {
 }
 
 func TestDefaultConfigDiagnostics(t *testing.T) {
-	for _, scenario := range []string{"absent", "priority", "malformed", "unreadable first", "unsearchable home", "inaccessible symlink target", "symlink loop", "supported symlink", "directory candidate", "explicit bypass"} {
+	for _, scenario := range []string{"absent", "priority", "malformed", "unreadable first", "unsearchable home", "inaccessible symlink target", "symlink loop", "supported symlink", "directory candidate", "explicit bypass", "explicit fifo", "discovered fifo", "unsupported extension"} {
 		t.Run(scenario, func(t *testing.T) {
 			home := t.TempDir()
 			base := filepath.Join(home, ".ssh-container-on-demand")
@@ -168,12 +171,27 @@ func TestDefaultConfigDiagnostics(t *testing.T) {
 					t.Fatal(err)
 				}
 				want, cause = "selected-yaml-kernel", "microvm.kernel.path"
+			case "explicit fifo", "discovered fifo":
+				if err := unix.Mkfifo(first, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "explicit fifo" {
+					args = []string{"--config", first, "serve"}
+				}
+				want, cause = first, "regular file"
+			case "unsupported extension":
+				path := filepath.Join(home, "config.unknown")
+				write(path, yamlConfig)
+				args = []string{"--config", path, "serve"}
+				want, cause = path, "unsupported config"
 			case "explicit bypass":
 				link(first, first)
 				args = []string{"--config", second, "serve"}
 				want, cause = "selected-yaml-kernel", "microvm.kernel.path"
 			}
-			command := exec.Command(os.Args[0], append([]string{"-test.run=^TestServeCLIHelper$", "--"}, args...)...)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			command := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestServeCLIHelper$", "--"}, args...)...)
 			command.Dir = t.TempDir()
 			command.Env = append(os.Environ(), "SSHVM_TEST_CLI=1", "HOME="+home)
 			output, err := command.CombinedOutput()

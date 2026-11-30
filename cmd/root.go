@@ -16,10 +16,14 @@ limitations under the License.
 package cmd
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -68,7 +72,7 @@ func initConfig() error {
 	viper.SetConfigFile(selection)
 	viper.AutomaticEnv() // read in environment variables that match
 
-	if err := viper.ReadInConfig(); err != nil {
+	if err := readRegularConfig(selection); err != nil {
 		var pathErr *os.PathError
 		if errors.As(err, &pathErr) {
 			return fmt.Errorf("configuration: %w", err)
@@ -76,6 +80,31 @@ func initConfig() error {
 		return fmt.Errorf("configuration %q: %w", selection, err)
 	}
 	return nil
+}
+
+func readRegularConfig(path string) error {
+	ext := strings.TrimPrefix(filepath.Ext(path), ".")
+	if !slices.Contains(viper.SupportedExts, ext) {
+		return viper.UnsupportedConfigError(ext)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|configNonblock, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("expected a regular file")
+	}
+	// Viper's reader API discards read errors. Check the read before decoding.
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return err
+	}
+	return viper.ReadConfig(bytes.NewReader(data))
 }
 
 // defaultConfigPath preserves Viper's format order and returns the first discovery error.
