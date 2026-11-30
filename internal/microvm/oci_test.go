@@ -527,3 +527,67 @@ func TestCachedTarTermination(t *testing.T) {
 		})
 	}
 }
+
+func TestFinalEntryTypeBeforePublication(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		kind  byte
+		upper string
+	}{
+		{"surviving FIFO", tar.TypeFifo, ""},
+		{"surviving device", tar.TypeChar, ""},
+		{"removed FIFO", tar.TypeFifo, ".wh.node"},
+		{"replaced device", tar.TypeBlock, "node"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			layers := []v1.Layer{testLayer(t, tar.Header{Name: "node", Typeflag: tc.kind})}
+			if tc.upper != "" {
+				layers = append(layers, testLayer(t, tar.Header{Name: tc.upper, Typeflag: tar.TypeReg}))
+			}
+			img, err := mutate.AppendLayers(empty.Image, layers...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest, err := img.Digest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cache := t.TempDir()
+			_, err = prepareCachedRootFS(t.Context(), cache, img, digest)
+			if tc.upper != "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "node") || !strings.Contains(err.Error(), "type") {
+				t.Fatalf("unexpected export result: %v", err)
+			}
+			if files, err := os.ReadDir(cache); err != nil || len(files) != 0 {
+				t.Fatalf("cache after rejected export: %v, %v", files, err)
+			}
+		})
+	}
+}
+
+func TestExistingCacheUnsupportedEntry(t *testing.T) {
+	archive, err := os.CreateTemp(t.TempDir(), "archive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	w := tar.NewWriter(archive)
+	if err := w.WriteHeader(&tar.Header{Name: "node", Typeflag: tar.TypeFifo}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, diskErr := planRootDisk(t.Context(), archive, 512)
+	_, ramErr := planRAMRoot(t.Context(), archive, 4096)
+	for _, err := range []error{diskErr, ramErr} {
+		if err == nil || !strings.Contains(err.Error(), "node") {
+			t.Fatalf("expected unsupported node diagnostic, got %v", err)
+		}
+	}
+}

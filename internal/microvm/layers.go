@@ -184,6 +184,12 @@ func validateFinalEntries(ctx context.Context, files map[string]*imageEntry) err
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		switch entry.header.Typeflag {
+		case tar.TypeDir, tar.TypeReg, tar.TypeRegA, tar.TypeSymlink:
+			// Hard links already point to their data-bearing entry.
+		default:
+			return fmt.Errorf("unsupported OCI tar entry type %d for %q", entry.header.Typeflag, name)
+		}
 		if name != "." && !guestconfig.ValidOwnership(entry.header.Uid, entry.header.Gid) {
 			return fmt.Errorf("invalid numeric ownership for %q (uid %d, gid %d)", name, entry.header.Uid, entry.header.Gid)
 		}
