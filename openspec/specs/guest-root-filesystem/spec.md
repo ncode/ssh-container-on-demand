@@ -196,3 +196,17 @@ The guest SHALL restore archived modification times for regular files and explic
 
 - **WHEN** a directory has children and two paths refer to the same regular inode
 - **THEN** the directory retains its image time and both file names report the data-bearing entry’s time
+
+### Requirement: Ext4 preflight uses the worker storage directory
+
+The startup formatter SHALL allocate its anonymous probe under the same parent directory used to create worker state, independently of the process temporary directory.
+
+#### Scenario: Different temporary directory
+
+- **WHEN** the process temporary directory points elsewhere
+- **THEN** both private worker state and the unlinked format probe use the worker storage parent
+
+#### Scenario: Probe lifetime
+
+- **WHEN** formatting succeeds, fails or is canceled
+- **THEN** the probe has zero names while allocated and releases storage on close

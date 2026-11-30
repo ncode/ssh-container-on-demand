@@ -25,6 +25,9 @@ func TestExt4ProbeLifetime(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer probe.Close()
+			if got := filepath.Dir(probe.Name()); got != "/tmp" {
+				t.Fatalf("ext4 probe parent %q differs from worker state parent", got)
+			}
 			st, err := probe.Stat()
 			if err != nil {
 				t.Fatal(err)

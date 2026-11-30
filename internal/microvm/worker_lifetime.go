@@ -19,6 +19,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const workerStateParent = "/tmp"
+
 const handoffLimit = 512
 
 // RunWorker owns a single VM until it stops or its serving process exits.
@@ -111,7 +113,7 @@ func receiveWorkerState(ctx context.Context, report *os.File) (*workerState, err
 	if !ok || err != nil || strconv.FormatUint(n, 10) != suffix {
 		return nil, errors.New("invalid worker state name")
 	}
-	state, err := openWorkerState(filepath.Join("/tmp", name))
+	state, err := openWorkerState(filepath.Join(workerStateParent, name))
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +142,7 @@ func runOwnedWorker(parent *os.File, announce func(context.Context, *workerState
 		close(accepted)
 		_, _ = io.Copy(io.Discard, parent)
 	}()
-	dir, err := os.MkdirTemp("/tmp", stateDirPrefix)
+	dir, err := os.MkdirTemp(workerStateParent, stateDirPrefix)
 	if err != nil {
 		return err
 	}

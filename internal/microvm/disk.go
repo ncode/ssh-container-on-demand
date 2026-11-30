@@ -113,7 +113,7 @@ func (p rootDiskPlan) validate(ctx context.Context, sizeMiB uint64) (err error) 
 
 // Unlink the empty probe before the formatter allocates any blocks.
 func openDiskProbe() (*os.File, error) {
-	disk, err := os.CreateTemp("", "sshvm-ext4-*")
+	disk, err := os.CreateTemp(workerStateParent, "sshvm-ext4-*")
 	if err != nil {
 		return nil, err
 	}
