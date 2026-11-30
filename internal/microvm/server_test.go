@@ -311,3 +311,72 @@ func TestAcceptFailureShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDelayedSSHBanner(t *testing.T) {
+	for _, outcome := range []string{"ready", "cancel", "exit"} {
+		t.Run(outcome, func(t *testing.T) {
+			dir, err := os.MkdirTemp("/tmp", "sshvm-probe-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+			socket := filepath.Join(dir, "s")
+			l, err := net.Listen("unix", socket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			exited := make(chan struct{})
+			go func() {
+				for {
+					conn, err := l.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer conn.Close()
+						if runtime.GOOS == "linux" {
+							conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+							if _, err := bufio.NewReader(conn).ReadString('\n'); err != nil {
+								return
+							}
+							fmt.Fprintln(conn, "OK 123")
+						}
+						switch outcome {
+						case "ready":
+							time.Sleep(350 * time.Millisecond)
+							fmt.Fprint(conn, "SSH-test\r\n")
+						case "exit":
+							close(exited)
+							<-ctx.Done()
+						case "cancel":
+							cancel()
+							<-ctx.Done()
+						}
+					}()
+				}
+			}()
+			conn, err := waitForSSH(ctx, socket, exited)
+			if outcome == "ready" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				got, err := bufio.NewReader(conn).ReadString('\n')
+				if err != nil || got != "SSH-test\r\n" {
+					t.Fatalf("banner %q: %v", got, err)
+				}
+				return
+			}
+			want := error(context.Canceled)
+			if outcome == "exit" {
+				want = errVMExited
+			}
+			if !errors.Is(err, want) {
+				t.Fatalf("got %v, want %v", err, want)
+			}
+		})
+	}
+}

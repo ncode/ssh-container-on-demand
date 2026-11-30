@@ -342,6 +342,7 @@ var errVMExited = errors.New("microVM worker exited before SSH was ready")
 func waitForSSH(ctx context.Context, socket string, exited <-chan struct{}) (net.Conn, error) {
 	const probeTimeout = 250 * time.Millisecond
 	d := net.Dialer{Timeout: probeTimeout}
+	bannerWait := probeTimeout
 	retry := time.NewTicker(100 * time.Millisecond)
 	defer retry.Stop()
 	for {
@@ -354,16 +355,42 @@ func waitForSSH(ctx context.Context, socket string, exited <-chan struct{}) (net
 		}
 		conn, err := dialGuestSSH(ctx, &d, socket)
 		if err == nil {
-			deadline := time.Now().Add(probeTimeout)
+			deadline := time.Now().Add(bannerWait)
 			if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
 				deadline = limit
 			}
-			conn.SetReadDeadline(deadline)
-			// The worker can accept the Unix connection before guest sshd is listening.
 			reader := bufio.NewReader(conn)
-			if prefix, err := reader.Peek(4); err == nil && string(prefix) == "SSH-" {
-				conn.SetReadDeadline(time.Time{})
-				return &readerConn{Conn: conn, reader: reader}, nil
+			probed := make(chan error, 1)
+			go func() {
+				if err := conn.SetReadDeadline(deadline); err != nil {
+					probed <- err
+					return
+				}
+				prefix, err := reader.Peek(4)
+				if err == nil && string(prefix) != "SSH-" {
+					err = errors.New("unexpected SSH identification")
+				}
+				probed <- err
+			}()
+			select {
+			case <-ctx.Done():
+				conn.Close()
+				return nil, ctx.Err()
+			case <-exited:
+				conn.Close()
+				return nil, errVMExited
+			case err := <-probed:
+				if err == nil {
+					if err := conn.SetReadDeadline(time.Time{}); err != nil {
+						conn.Close()
+						return nil, err
+					}
+					return &readerConn{Conn: conn, reader: reader}, nil
+				}
+				if errors.Is(err, os.ErrDeadlineExceeded) {
+					// Keep retrying silent sockets, giving delayed banners longer to arrive.
+					bannerWait += probeTimeout
+				}
 			}
 			conn.Close()
 		}
