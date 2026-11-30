@@ -545,3 +545,55 @@ func TestHostKeyPublicationBarriers(t *testing.T) {
 		}
 	}
 }
+
+func TestHostKeyEnvelope(t *testing.T) {
+	var b bytes.Buffer
+	if err := generateHostKey(&b); err != nil {
+		t.Fatal(err)
+	}
+	key := b.String()
+	padding := strings.Repeat(" ", (64<<10)-len(key))
+	for _, tc := range []struct {
+		name, contents string
+		valid          bool
+	}{
+		{"exact limit", padding + key, true},
+		{"surrounding whitespace", "\t\n" + key + " \n", true},
+		{"oversize", padding + key + " ", false},
+		{"prefix", "notes\n" + key, false},
+		{"suffix", key + "notes", false},
+		{"two blocks", key + key, false},
+		{"malformed prefix", "-----BEGIN BROKEN-----\n" + key, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, canonicalKey)
+			if err := os.WriteFile(path, []byte(tc.contents), 0600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := stableHostKey(t.Context(), dir)
+			if tc.valid {
+				if err != nil || !bytes.Equal(got, b.Bytes()) {
+					t.Fatal("expected only the original PEM block", err)
+				}
+			} else if !errors.Is(err, errInvalidHostKey) || len(got) != 0 {
+				t.Fatal("invalid key accepted or unexpected diagnostic", err)
+			}
+			stored, err := os.ReadFile(path)
+			if err != nil || string(stored) != tc.contents {
+				t.Fatal("canonical identity file changed", err)
+			}
+		})
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, pendingKey), []byte(key+"notes"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := stableHostKey(t.Context(), dir)
+	if err != nil || bytes.HasPrefix(got, b.Bytes()) {
+		t.Fatal("invalid pending key was not regenerated", err)
+	}
+	if _, err := ssh.ParsePrivateKey(got); err != nil {
+		t.Fatal(err)
+	}
+}

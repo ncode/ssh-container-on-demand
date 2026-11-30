@@ -3,6 +3,7 @@
 package microvm
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -48,10 +49,24 @@ func readHostKey(path string, singleName bool) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	key, err := io.ReadAll(f)
+	const limit = 64 << 10
+	key, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
 		return nil, err
 	}
+	if len(key) > limit {
+		return nil, errInvalidHostKey
+	}
+	key = bytes.TrimSpace(key)
+	// pem.Decode skips malformed leading blocks when a later block is valid.
+	if !bytes.HasPrefix(key, []byte("-----BEGIN ")) || bytes.Contains(key, []byte("\n-----BEGIN ")) {
+		return nil, errInvalidHostKey
+	}
+	block, rest := pem.Decode(key)
+	if block == nil || len(rest) != 0 {
+		return nil, errInvalidHostKey
+	}
+	key = pem.EncodeToMemory(block)
 	if _, err := ssh.ParsePrivateKey(key); err != nil {
 		return nil, errInvalidHostKey
 	}
