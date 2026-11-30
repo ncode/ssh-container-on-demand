@@ -14,42 +14,52 @@ import (
 func TestKernelPath(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "Image")
-	data := make([]byte, 64)
+	data := make([]byte, 65)
 	copy(data[56:60], "ARM\x64")
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := KernelPath(path); err != nil || got != path {
-		t.Fatalf("path = %q, error = %v", got, err)
+	got, err := OpenKernel(path)
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer got.Close()
 	for _, invalid := range []string{"", dir} {
-		if _, err := KernelPath(invalid); err == nil {
+		if _, err := OpenKernel(invalid); err == nil {
 			t.Fatalf("accepted invalid kernel %q", invalid)
+		}
+	}
+	for _, size := range []int{0, 63, 64} {
+		if err := os.WriteFile(path, data[:size], 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenKernel(path); err == nil {
+			t.Fatalf("accepted %d-byte image", size)
 		}
 	}
 	data[56] = 0
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := KernelPath(path); err == nil {
+	if _, err := OpenKernel(path); err == nil {
 		t.Fatal("accepted invalid kernel magic")
 	}
 }
 
 func TestStableHostKey(t *testing.T) {
 	dir := t.TempDir()
-	first, err := stableHostKey(dir)
+	first, err := stableHostKey(t.Context(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := stableHostKey(dir)
+	second, err := stableHostKey(t.Context(), dir)
 	if err != nil || !bytes.Equal(first, second) {
 		t.Fatalf("host key was not reused: %v", err)
 	}
 	if err := os.Chmod(filepath.Join(dir, "ssh_host_ed25519_key"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stableHostKey(dir); err == nil {
+	if _, err := stableHostKey(t.Context(), dir); err == nil {
 		t.Fatal("accepted a non-private host key")
 	}
 }

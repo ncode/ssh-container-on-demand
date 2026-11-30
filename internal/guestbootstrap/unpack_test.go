@@ -3,11 +3,71 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"time"
 )
+
+func TestFinalizeRootFSMetadata(t *testing.T) {
+	type entry = struct {
+		header tar.Header
+		data   string
+	}
+	uid, gid := os.Geteuid(), os.Getegid()
+	if uid == 0 {
+		uid, gid = 123, 456
+	}
+	built := time.Unix(946684800, 123456000)
+	source := built.Add(time.Hour)
+	data := archive(t,
+		entry{header: tar.Header{Name: "tmp", Typeflag: tar.TypeDir, Mode: 01777, Uid: os.Geteuid(), Gid: os.Getegid()}},
+		entry{header: tar.Header{Name: "bin", Format: tar.FormatPAX, ModTime: built, Typeflag: tar.TypeDir, Mode: 0755, Uid: os.Geteuid(), Gid: os.Getegid()}},
+		entry{header: tar.Header{Name: "bin/source", Format: tar.FormatPAX, ModTime: source, Mode: 0644, Uid: uid, Gid: gid}},
+		entry{header: tar.Header{Name: "bin/tool", Format: tar.FormatPAX, ModTime: built, Mode: 06755, Uid: uid, Gid: gid}, data: "file"},
+		entry{header: tar.Header{Name: "alias", Typeflag: tar.TypeLink, Linkname: "bin/tool"}},
+		entry{header: tar.Header{Name: "symlink", Typeflag: tar.TypeSymlink, Linkname: "bin/tool", Uid: os.Geteuid(), Gid: os.Getegid()}},
+	)
+	dir := t.TempDir()
+	if err := unpackRootFS(bytes.NewReader(data), dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := finalizeRootFS(bytes.NewReader(data), dir); err != nil {
+		t.Fatal(err)
+	}
+	lstat := func(name string) os.FileInfo {
+		t.Helper()
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info
+	}
+	tmp := lstat("tmp")
+	if mode := tmp.Mode() & (os.ModeSticky | os.ModePerm); mode != os.ModeSticky|0777 {
+		t.Errorf("tmp mode = %v", mode)
+	}
+	tool, alias := lstat("bin/tool"), lstat("alias")
+	if !os.SameFile(tool, alias) || tool.Mode() != 0755 {
+		t.Errorf("tool mode = %v, alias points to same inode = %v", tool.Mode(), os.SameFile(tool, alias))
+	}
+	for name, want := range map[string]time.Time{"bin": built, "bin/tool": built, "bin/source": source, "alias": built} {
+		if got := lstat(name).ModTime(); !got.Equal(want) {
+			t.Errorf("%s mtime = %v, want %v", name, got, want)
+		}
+	}
+	owner := tool.Sys().(*syscall.Stat_t)
+	if int(owner.Uid) != uid || int(owner.Gid) != gid {
+		t.Errorf("tool owner = %d:%d, want %d:%d", owner.Uid, owner.Gid, uid, gid)
+	}
+	linkOwner := lstat("symlink").Sys().(*syscall.Stat_t)
+	if int(linkOwner.Uid) != os.Geteuid() || int(linkOwner.Gid) != os.Getegid() {
+		t.Errorf("link owner = %d:%d", linkOwner.Uid, linkOwner.Gid)
+	}
+}
 
 func archive(t *testing.T, entries ...struct {
 	header tar.Header
@@ -85,5 +145,41 @@ func TestUnpackRejectsSymlinkEscape(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(outside, "escaped")); !os.IsNotExist(err) {
 		t.Fatalf("outside file exists or cannot be inspected: %v", err)
+	}
+}
+
+func TestHardLinkWork(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.WriteFile("base", []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	links := []hardLink{{"sibling", "0"}}
+	for i := range 128 {
+		links = append(links, hardLink{fmt.Sprint(i), fmt.Sprint(i + 1)})
+	}
+	links = append(links, hardLink{"128", "base"})
+	count := 0
+	err = materializeLinks(links, func(target, name string) error { count++; return root.Link(target, name) })
+	if err != nil || count > 2*len(links) {
+		t.Fatalf("%d attempts for %d links: %v", count, len(links), err)
+	}
+	base, err := root.Stat("base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range links {
+		info, err := root.Stat(l.name)
+		if err != nil || !os.SameFile(base, info) {
+			t.Fatalf("alias %s: %v", l.name, err)
+		}
+	}
+	for _, bad := range [][]hardLink{{{"x", "missing"}}, {{"x", "y"}, {"y", "x"}}} {
+		if err := materializeLinks(bad, root.Link); err == nil {
+			t.Fatal("accepted unresolved links")
+		}
 	}
 }

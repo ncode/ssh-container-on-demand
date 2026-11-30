@@ -1,1 +1,1 @@
-The Makefile builds the Linux ARM64 guest-bootstrap executable here for embedding in the macOS binary.
+The empty `bootstrap` file lets ordinary Go builds and tests compile without a generated guest. Each service release embeds its own compiled Linux guest through a private Go build overlay.

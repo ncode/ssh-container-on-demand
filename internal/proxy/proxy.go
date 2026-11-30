@@ -27,10 +27,12 @@ func copy(src net.Conn, dst net.Conn, e chan<- error) {
 
 // Bridge relays both directions and closes both connections when either stream ends.
 func Bridge(source, destination net.Conn) error {
-	defer source.Close()
-	defer destination.Close()
 	results := make(chan error, 2)
 	go copy(source, destination, results)
 	go copy(destination, source, results)
-	return <-results
+	err := <-results
+	source.Close()
+	destination.Close()
+	<-results
+	return err
 }

@@ -16,9 +16,14 @@ limitations under the License.
 package cmd
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
-	"log"
+	"io"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -30,16 +35,17 @@ var cfgFile string
 
 // rootCmd represents the base command when called without any subcommands
 var rootCmd = &cobra.Command{
-	Use:              "ssh-container-on-demand",
-	Short:            "Start an isolated SSH environment on demand",
-	PersistentPreRun: func(_ *cobra.Command, _ []string) { initConfig() },
+	Use:               "ssh-container-on-demand",
+	Short:             "Start an isolated SSH environment on demand",
+	SilenceErrors:     true,
+	PersistentPreRunE: func(_ *cobra.Command, _ []string) error { return initConfig() },
 }
 
 // Execute adds all child commands to the root command and sets flags appropriately.
 // This is called by main.main(). It only needs to happen once to the rootCmd.
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
-		fmt.Println(err)
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
@@ -49,27 +55,73 @@ func init() {
 }
 
 // initConfig reads in config file and ENV variables if set.
-func initConfig() {
-	if cfgFile != "" {
-		// Use config file from the flag.
-		viper.SetConfigFile(cfgFile)
-	} else {
-		// Find home directory.
+func initConfig() error {
+	selection := cfgFile
+	if selection == "" {
 		home, err := homedir.Dir()
 		if err != nil {
-			fmt.Println(err)
-			os.Exit(1)
+			return fmt.Errorf("locate home configuration: %w", err)
 		}
 
-		// Search config in home directory with name ".ssh-container-on-demand" (without extension).
-		viper.AddConfigPath(home)
-		viper.SetConfigName(".ssh-container-on-demand")
+		selection, err = defaultConfigPath(home)
+		if err != nil {
+			return err
+		}
 	}
 
+	viper.SetConfigFile(selection)
 	viper.AutomaticEnv() // read in environment variables that match
 
-	// If a config file is found, read it in.
-	if err := viper.ReadInConfig(); err != nil {
-		log.Fatalln("unable to find config file")
+	if err := readRegularConfig(selection); err != nil {
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			return fmt.Errorf("configuration: %w", err)
+		}
+		return fmt.Errorf("configuration %q: %w", selection, err)
 	}
+	return nil
+}
+
+func readRegularConfig(path string) error {
+	ext := strings.TrimPrefix(filepath.Ext(path), ".")
+	if !slices.Contains(viper.SupportedExts, ext) {
+		return viper.UnsupportedConfigError(ext)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|configNonblock, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("expected a regular file")
+	}
+	// Viper's reader API discards read errors. Check the read before decoding.
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return err
+	}
+	return viper.ReadConfig(bytes.NewReader(data))
+}
+
+// defaultConfigPath preserves Viper's format order and returns the first discovery error.
+func defaultConfigPath(home string) (string, error) {
+	base := filepath.Join(home, ".ssh-container-on-demand")
+	for _, ext := range viper.SupportedExts {
+		path := base + "." + ext
+		info, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("discover configuration: %w", err)
+		}
+		if !info.IsDir() {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("default configuration %q not found", base)
 }

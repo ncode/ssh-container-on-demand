@@ -16,14 +16,17 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -41,19 +44,76 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) == 2 && os.Args[1] == "ssh" {
+		account, err := readGuestAccount()
+		if err != nil {
+			log.Fatalf("read guest account: %q", err.Error())
+		}
+		if err := serveSSH(account); err != nil {
+			log.Fatalf("serve SSH: %q", err.Error())
+		}
+		return
+	}
 	if len(os.Args) != 1 {
 		log.Fatal("invalid guest bootstrap arguments")
 	}
-	account, err := readGuestAccount()
-	if err != nil {
-		log.Printf("read guest account: %q", err.Error())
-	} else if err := prepareGuest(account); err != nil {
-		log.Printf("prepare guest: %q", err.Error())
-	} else if err := serveSSH(account); err != nil {
-		log.Printf("serve SSH: %q", err.Error())
+	if os.Getpid() != 1 {
+		log.Fatal("guest bootstrap must run as init")
+	}
+	if err := bootGuest(); err != nil {
+		log.Printf("guest boot failed: %q", err.Error())
+	}
+	if err := unix.Reboot(unix.LINUX_REBOOT_CMD_POWER_OFF); err != nil {
+		log.Printf("power off guest: %v", err)
 	}
 	for {
 		time.Sleep(time.Hour)
+	}
+}
+
+func bootGuest() error {
+	serial, err := guestConsole()
+	if err != nil {
+		return fmt.Errorf("prepare guest console: %w", err)
+	}
+	log.SetOutput(serial)
+	account, err := readGuestAccount()
+	if err != nil {
+		return fmt.Errorf("read guest account: %w", err)
+	}
+	if err := prepareGuest(account, serial); err != nil {
+		return fmt.Errorf("prepare guest: %w", err)
+	}
+	if err := superviseSSH(); err != nil {
+		return fmt.Errorf("serve SSH: %w", err)
+	}
+	return nil
+}
+
+func superviseSSH() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(exe, "ssh")
+	cmd.Stdout, cmd.Stderr = log.Writer(), log.Writer()
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start SSH service: %w", err)
+	}
+	defer cmd.Process.Release()
+	// PID 1 owns its SSH child and adopted orphans. SSH owns its command waits.
+	for {
+		var status unix.WaitStatus
+		pid, err := unix.Wait4(-1, &status, 0, nil)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if pid == cmd.Process.Pid {
+			return fmt.Errorf("SSH service exited with wait status %#x", int(status))
+		}
 	}
 }
 
@@ -69,22 +129,21 @@ func readGuestAccount() (guestconfig.Account, error) {
 	return account, account.Validate()
 }
 
-func prepareGuest(account guestconfig.Account) error {
+func guestConsole() (*os.File, error) {
 	if err := os.MkdirAll("/dev", 0755); err != nil {
-		return err
+		return nil, err
 	}
 	if err := unix.Mount("devtmpfs", "/dev", "devtmpfs", 0, ""); err != nil {
-		return err
+		return nil, err
 	}
-	serial, err := os.OpenFile("/dev/hvc0", os.O_WRONLY, 0)
-	if err != nil {
-		return err
-	}
-	log.SetOutput(serial)
+	return os.OpenFile("/dev/hvc0", os.O_WRONLY, 0)
+}
+
+func prepareGuest(account guestconfig.Account, serial *os.File) error {
 	if err := os.MkdirAll("/dev/pts", 0755); err != nil {
 		return err
 	}
-	ptsOptions := fmt.Sprintf("uid=%d,mode=0620,ptmxmode=0000", account.UID)
+	ptsOptions := fmt.Sprintf("uid=%d,mode=0620,ptmxmode=0666", account.UID)
 	if err := unix.Mount("devpts", "/dev/pts", "devpts", unix.MS_NOSUID|unix.MS_NOEXEC, ptsOptions); err != nil {
 		return fmt.Errorf("mount devpts: %w", err)
 	}
@@ -115,7 +174,7 @@ func prepareGuest(account guestconfig.Account) error {
 	if err := os.Mkdir(guestRoot, 0755); err != nil {
 		return err
 	}
-	if err := mountGuestRoot(slices.Contains(args, "sshvm.disk=ext4")); err != nil {
+	if err := mountGuestRoot(args); err != nil {
 		return fmt.Errorf("mount writable guest root: %w", err)
 	}
 	if err := os.Chown(guestRoot, int(account.UID), int(account.UID)); err != nil {
@@ -136,15 +195,17 @@ func prepareGuest(account guestconfig.Account) error {
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("unpack OCI root filesystem: %w", err)
 	}
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("rewind OCI root filesystem: %w", err)
+	}
+	if err := finalizeRootFS(src, guestRoot); err != nil {
+		return fmt.Errorf("restore OCI root filesystem metadata: %w", err)
+	}
 	if err := os.Chown(guestRoot, 0, 0); err != nil {
 		return err
 	}
 	if err := os.Chmod(guestRoot, 0755); err != nil {
 		return err
-	}
-	info, err := os.Lstat(filepath.Join(guestRoot, "bin/sh"))
-	if err != nil || (info.Mode()&os.ModeSymlink == 0 && (!info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0)) {
-		return errors.New("OCI image has no usable /bin/sh")
 	}
 	dev, err := guestMountpoint("dev")
 	if err != nil {
@@ -160,6 +221,9 @@ func prepareGuest(account guestconfig.Account) error {
 	}
 	if err := unix.Mount("/dev/pts", pts, "", unix.MS_BIND, ""); err != nil {
 		return fmt.Errorf("expose guest /dev/pts: %w", err)
+	}
+	if err := os.Symlink("pts/ptmx", filepath.Join(dev, "ptmx")); err != nil {
+		return fmt.Errorf("expose guest /dev/ptmx: %w", err)
 	}
 	for _, device := range []struct {
 		name         string
@@ -188,12 +252,46 @@ func prepareGuest(account guestconfig.Account) error {
 			return fmt.Errorf("mount guest /%s: %w", fs.name, err)
 		}
 	}
-	return provisionGuestAccount(guestRoot, account)
+	if err := provisionGuestAccount(guestRoot, account); err != nil {
+		return err
+	}
+	if err := verifyLoginShell(account); err != nil {
+		return fmt.Errorf("OCI image has no usable /bin/sh for login account: %w", err)
+	}
+	return nil
 }
 
-func mountGuestRoot(diskBacked bool) error {
+func verifyLoginShell(account guestconfig.Account) error {
+	const marker = "sshvm-ready"
+	const status = 37
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	probe := guestShell(ctx, account, "-c", fmt.Sprintf("printf %s; exit %d", marker, status))
+	// Ending the probe's PID namespace also reaps any descendants of the image shell.
+	probe.SysProcAttr.Cloneflags = unix.CLONE_NEWPID
+	stdout, err := probe.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := probe.Start(); err != nil {
+		return err
+	}
+	output, readErr := io.ReadAll(io.LimitReader(stdout, int64(len(marker)+1)))
+	stdout.Close()
+	runErr := probe.Wait()
+	if err := errors.Join(readErr, ctx.Err()); err != nil {
+		return err
+	}
+	var exit *exec.ExitError
+	if !errors.As(runErr, &exit) || exit.ExitCode() != status || string(output) != marker {
+		return errors.Join(errors.New("shell probe returned unexpected output or status"), runErr)
+	}
+	return nil
+}
+
+func mountGuestRoot(args []string) error {
 	flags := uintptr(unix.MS_NOSUID | unix.MS_NODEV)
-	if diskBacked {
+	if slices.Contains(args, "sshvm.disk=ext4") {
 		disk, err := openGuestDisk("/dev/vdb")
 		if err != nil {
 			return err
@@ -201,7 +299,30 @@ func mountGuestRoot(diskBacked bool) error {
 		disk.Close()
 		return unix.Mount("/dev/vdb", guestRoot, "ext4", flags, "")
 	}
-	return unix.Mount("tmpfs", guestRoot, "tmpfs", flags, "mode=0755")
+	value := func(key string) (uint64, error) {
+		for _, arg := range args {
+			if raw, ok := strings.CutPrefix(arg, key+"="); ok {
+				n, err := strconv.ParseUint(raw, 10, 48)
+				if err == nil && n > 0 {
+					return n, nil
+				}
+				break
+			}
+		}
+		return 0, fmt.Errorf("invalid %s", key)
+	}
+	size, err := value("sshvm.tmpfs_mib")
+	if err != nil {
+		return err
+	}
+	inodes, err := value("sshvm.tmpfs_inodes")
+	if err != nil {
+		return err
+	}
+	if size > 1<<40 || inodes > 1<<32-1 {
+		return errors.New("invalid tmpfs capacity")
+	}
+	return unix.Mount("tmpfs", guestRoot, "tmpfs", flags, fmt.Sprintf("mode=0755,size=%dm,nr_inodes=%d", size, inodes))
 }
 
 func openGuestDisk(path string) (*os.File, error) {
